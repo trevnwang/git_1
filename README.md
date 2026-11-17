@@ -18,8 +18,8 @@
 | 卸载 | Windows「应用和功能」→ MBD 组件全生命周期 Git 工具；或开始菜单卸载快捷方式 |
 | 签名 | **未做代码签名**，Windows SmartScreen 可能提示“未知发布者”，选择“仍要运行”即可 |
 | 安装包内容 | 自包含 .NET 10 运行时 + Host + 前端资源（无需另装 .NET） |
-| 文件大小 | 46,546,076 字节 |
-| SHA256 | `CE19C9C04318507C686C4850D9C58CFA9F923B5518D68C88B22C112F09FEA06D` |
+| 文件大小 | 约 45 MiB，随构建内容变化 |
+| SHA256 | 执行 `Get-FileHash .\MbdGitTool-Setup-1.0.0.exe -Algorithm SHA256` 查看实际值 |
 
 首次启动会自动进入四步配置向导（工作区 → Gitea → Token → 确认），可测试连接并“保存并启动”；之后也可在菜单「设置」中修改。未配置时标题栏会显示“未配置 · 去设置”，不会把 Mock 数据当作真实数据。
 
@@ -134,7 +134,12 @@ dotnet publish src\MbdGitTool.Host\MbdGitTool.Host.csproj `
 # 2) NSIS 打包（根目录 installer.nsi）
 & "C:\Program Files (x86)\NSIS\makensis.exe" installer.nsi
 # 产物：MbdGitTool-Setup-1.0.0.exe
+
+# 验证安装程序的 WebView2 Runtime 检测逻辑
+.\tests\installer-webview2.Tests.ps1
 ```
+
+安装程序会检查系统级和当前用户级 WebView2 Evergreen Runtime；未检测到时会提示，但不会阻止安装。如果使用其他管理员账户进行提权，用户级检测针对的是该管理员账户。
 
 解决方案文件：`MbdGitTool.sln`（VS 2026 直接打开）。
 

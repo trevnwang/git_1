@@ -59,10 +59,15 @@ Function .onInit
   ${EndIf}
 
   ; WebView2 Runtime 检测（不强制阻止安装，给出明确提示）
-  ReadRegStr $0 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F1E7BB9A-1A9E-4B7A-9D0A-1F3D2A6B7C11}" "pv"
-  ReadRegStr $1 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F1E7BB9A-1A9E-4B7A-9D0A-1F3D2A6B7C11}" "pv"
-  StrCmp $0 "" 0 webview_ok
-  StrCmp $1 "" 0 webview_ok
+  SetRegView 32
+  ReadRegStr $0 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+  ReadRegStr $1 HKCU "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+  StrCmp $0 "" webview_check_user
+  StrCmp $0 "0.0.0.0" webview_check_user webview_ok
+webview_check_user:
+  StrCmp $1 "" webview_missing
+  StrCmp $1 "0.0.0.0" webview_missing webview_ok
+webview_missing:
   MessageBox MB_ICONEXCLAMATION|MB_OK "未检测到 Microsoft Edge WebView2 Runtime。$\r$\n$\r$\n程序可安装，但首次启动前请安装 WebView2 Evergreen Runtime，否则界面无法显示。$\r$\n下载：https://developer.microsoft.com/microsoft-edge/webview2/"
 webview_ok:
 FunctionEnd

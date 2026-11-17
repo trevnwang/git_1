@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -40,6 +41,151 @@ public sealed class HostCommandRouterTests
         Assert.NotNull(snapshot.Freshness);
         Assert.NotNull(snapshot.Capabilities);
         Assert.True(snapshot.Capabilities!.RepoActions);
+    }
+
+    [Fact]
+    public async Task Dispatch_SnapshotPages_ReturnCompleteStableSnapshot()
+    {
+        using var router = CreateMockRouter();
+        var first = await CallAsync(router, "getSnapshotPage", new { limit = 1 });
+        Assert.True(first.Ok, first.Error?.Message);
+        var page = JsonSerializer.SerializeToElement(first.Data, WebJson);
+        var token = page.GetProperty("snapshotId").GetString();
+        var total = page.GetProperty("total").GetInt32();
+        Assert.True(total > 1);
+        var delivered = typeof(HostCommandRouter).GetField("_deliveredIndex", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        Assert.Null(delivered.GetValue(router));
+        var incomplete = await CallAsync(router, "completeSnapshotPages", new { snapshotId = token });
+        Assert.Equal(BridgeErrorCodes.ConcurrentChange, incomplete.Error!.Code);
+        var items = new System.Collections.Generic.List<string>();
+        while (true)
+        {
+            foreach (var component in page.GetProperty("snapshot").GetProperty("components").EnumerateArray())
+                items.Add(component.GetProperty("componentId").GetString()!);
+            var next = page.GetProperty("nextOffset");
+            if (next.ValueKind == JsonValueKind.Null) break;
+            var result = await CallAsync(router, "getSnapshotPage", new { snapshotId = token, offset = next.GetInt32(), limit = 1 });
+            Assert.True(result.Ok, result.Error?.Message);
+            page = JsonSerializer.SerializeToElement(result.Data, WebJson);
+        }
+        Assert.Null(delivered.GetValue(router));
+        Assert.True((await CallAsync(router, "completeSnapshotPages", new { snapshotId = token })).Ok);
+        Assert.NotNull(delivered.GetValue(router));
+        var legacy = await CallAsync(router, "getSnapshot", null);
+        Assert.Equal(Assert.IsType<SnapshotDto>(legacy.Data).Components.Select(c => c.ComponentId), items);
+        Assert.Equal(total, items.Count);
+    }
+
+    [Fact]
+    public async Task Dispatch_SnapshotPages_LargeSnapshotFitsBridgeAndPreservesAllData()
+    {
+        var config = TestAudit.NewConfig();
+        using var snapshots = new SnapshotService(config);
+        var repo = new RepoDto("IMPL", "SYNCED", null, "main", "abc123", 0, 0, 0, 0, true,
+            @"C:\workspace\repo", Array.Empty<string>(), RepoName: "repo");
+        var components = Enumerable.Range(0, 1100).Select(i =>
+            new ComponentDto($"component-{i}", "SYNCED", 1, new string('x', 2100), null, false,
+                Array.Empty<string>(), new[] { repo })).ToArray();
+        var snapshot = new SnapshotDto("local", null, null, "2026-01-01", components,
+            new CountsDto(components.Length, components.Length, 0));
+        Assert.True(JsonSerializer.Serialize(new { id = "test", ok = true, data = snapshot }, WebJson).Length >
+            HostCommandRouter.MaxResponseBytes);
+        typeof(SnapshotService).GetField("_current", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(snapshots, snapshot);
+        using var router = new HostCommandRouter(config, snapshots);
+        var collected = new System.Collections.Generic.List<string>();
+        string? token = null;
+        var offset = 0;
+        var pageCount = 0;
+        do
+        {
+            var result = await CallAsync(router, "getSnapshotPage", new { snapshotId = token, offset, limit = 100 });
+            Assert.True(result.Ok, result.Error?.Message);
+            Assert.True(JsonSerializer.Serialize(new { id = Guid.NewGuid().ToString(), ok = true, data = result.Data }, WebJson).Length <=
+                HostCommandRouter.MaxResponseBytes);
+            var page = JsonSerializer.SerializeToElement(result.Data, WebJson);
+            token = page.GetProperty("snapshotId").GetString();
+            Assert.Equal(components.Length, page.GetProperty("total").GetInt32());
+            Assert.Equal(components.Length, page.GetProperty("snapshot").GetProperty("counts").GetProperty("components").GetInt32());
+            foreach (var component in page.GetProperty("snapshot").GetProperty("components").EnumerateArray())
+            {
+                collected.Add(component.GetProperty("componentId").GetString()!);
+                Assert.Equal(new string('x', 2100), component.GetProperty("branch").GetString());
+                Assert.Equal("abc123", component.GetProperty("repos")[0].GetProperty("headSha").GetString());
+            }
+            var next = page.GetProperty("nextOffset");
+            offset = next.ValueKind == JsonValueKind.Null ? -1 : next.GetInt32();
+            pageCount++;
+        } while (offset >= 0);
+        Assert.True(pageCount > 1);
+        Assert.Equal(components.Select(c => c.ComponentId), collected);
+        Assert.True((await CallAsync(router, "completeSnapshotPages", new { snapshotId = token })).Ok);
+    }
+
+    [Fact]
+    public async Task Dispatch_SnapshotPages_InvalidatedSnapshotCannotBeCompleted()
+    {
+        var config = TestAudit.NewConfig();
+        using var snapshots = new SnapshotService(config);
+        using var router = new HostCommandRouter(config, snapshots);
+        var result = await CallAsync(router, "getSnapshotPage", new { limit = 1 });
+        Assert.True(result.Ok);
+        var page = JsonSerializer.SerializeToElement(result.Data, WebJson);
+        var token = page.GetProperty("snapshotId").GetString();
+        snapshots.Invalidate();
+        var next = await CallAsync(router, "getSnapshotPage", new { snapshotId = token, offset = 1 });
+        Assert.Equal(BridgeErrorCodes.ConcurrentChange, next.Error!.Code);
+        var complete = await CallAsync(router, "completeSnapshotPages", new { snapshotId = token });
+        Assert.Equal(BridgeErrorCodes.ConcurrentChange, complete.Error!.Code);
+    }
+
+    [Fact]
+    public async Task Dispatch_SnapshotPages_ConcurrentStartInvalidatesPriorTransfer()
+    {
+        using var router = CreateMockRouter();
+        var first = await CallAsync(router, "getSnapshotPage", new { limit = 1 });
+        var id = JsonSerializer.SerializeToElement(first.Data, WebJson).GetProperty("snapshotId").GetString();
+        var second = await CallAsync(router, "getSnapshotPage", new { limit = 1 });
+        Assert.True(second.Ok);
+        var next = await CallAsync(router, "getSnapshotPage", new { snapshotId = id, offset = 1 });
+        Assert.Equal(BridgeErrorCodes.ConcurrentChange, next.Error!.Code);
+    }
+
+    [Fact]
+    public async Task Dispatch_SnapshotPages_RejectsOversizedIndividualComponent()
+    {
+        var config = TestAudit.NewConfig();
+        using var snapshots = new SnapshotService(config);
+        var component = new ComponentDto("large", "SYNCED", 1, new string('x', HostCommandRouter.MaxResponseBytes), null,
+            false, Array.Empty<string>(), Array.Empty<RepoDto>());
+        var snapshot = new SnapshotDto("local", null, null, "2026-01-01", new[] { component });
+        typeof(SnapshotService).GetField("_current", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(snapshots, snapshot);
+        using var router = new HostCommandRouter(config, snapshots);
+        var result = await CallAsync(router, "getSnapshotPage", new { });
+        Assert.Equal(BridgeErrorCodes.ResponseTooLarge, result.Error!.Code);
+    }
+
+    [Fact]
+    public async Task Dispatch_SnapshotPages_ShrinksPageWhenRequestedComponentsAreTooLarge()
+    {
+        var config = TestAudit.NewConfig();
+        using var snapshots = new SnapshotService(config);
+        var components = Enumerable.Range(0, 100).Select(i =>
+            new ComponentDto($"large-{i}", "SYNCED", 1, new string('x', 30000), null, false,
+                Array.Empty<string>(), Array.Empty<RepoDto>())).ToArray();
+        var snapshot = new SnapshotDto("local", null, null, "2026-01-01", components);
+        typeof(SnapshotService).GetField("_current", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(snapshots, snapshot);
+        using var router = new HostCommandRouter(config, snapshots);
+        var result = await CallAsync(router, "getSnapshotPage", new { limit = 100 });
+        Assert.True(result.Ok, result.Error?.Message);
+        var page = JsonSerializer.SerializeToElement(result.Data, WebJson);
+        var count = page.GetProperty("snapshot").GetProperty("components").GetArrayLength();
+        Assert.InRange(count, 1, 99);
+        Assert.Equal(count, page.GetProperty("nextOffset").GetInt32());
+        Assert.True(JsonSerializer.Serialize(new { id = "test", ok = true, data = result.Data }, WebJson).Length <
+            HostCommandRouter.MaxResponseBytes);
     }
 
     [Fact]

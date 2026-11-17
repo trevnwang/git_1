@@ -1,15 +1,150 @@
 # MBD 组件全生命周期 Git 工具 — 软件需求规格说明书（SRS v1.0）
 
-| 项目 | 内容 |
-|---|---|
-| 文档版本 | **v1.0**（2026-11-15） |
-| 状态 | v1.0 发布基线；历史 0.x 规格与评审记录归档于 `reqs/archive/`、`docs/archive/` |
-| 说明 | 每条需求一个二级标题；需求编号即标题前缀。验收标准以归档 Annex A 与 `docs/m2b-ac-op-gap.md` 为准。 |
-| 未实现/待确认 | 见根目录 `README.md` 的“v1.0 已知限制与待确认项” |
+| 项目          | 内容                                                                                               |
+| ------------- | -------------------------------------------------------------------------------------------------- |
+| 文档版本      | **v1.1**（2026-11-17）                                                                             |
+| 状态          | 内部调试版本                                                                                       |
+| 说明          | 每条需求一个三级标题；需求编号即标题前缀。验收标准以归档 Annex A 与 `docs/m2b-ac-op-gap.md` 为准。 |
+| 未实现/待确认 | 见根目录 `README.md` 的“v1.1 已知限制与待确认项”                                                   |
 
 > 约定：`P0` = v1.0 不可缺；`P1` = v1.0 应完成；`P2` = 可排 v1.1。状态为功能实现状态；最终 Gate 签收状态以 README 为准。
 
-## FR-CFG-01
+## History
+
+- **v1.0**（2026-11-15）：发布基线版本，包含 MBD 组件全生命周期 Git 工具的初始功能需求。
+- **v1.1**（2026-12-01）：新增需求`FR-SYNC-07`
+
+## Content
+
+- [MBD 组件全生命周期 Git 工具 — 软件需求规格说明书（SRS v1.0）](#mbd-组件全生命周期-git-工具--软件需求规格说明书srs-v10)
+  - [History](#history)
+  - [Content](#content)
+  - [功能需求](#功能需求)
+    - [FR-CFG-01](#fr-cfg-01)
+    - [FR-CFG-02](#fr-cfg-02)
+    - [FR-CFG-03](#fr-cfg-03)
+    - [FR-CFG-04](#fr-cfg-04)
+    - [FR-CFG-05](#fr-cfg-05)
+    - [FR-CFG-06](#fr-cfg-06)
+  - [同步功能需求](#同步功能需求)
+    - [FR-SYNC-01](#fr-sync-01)
+    - [FR-SYNC-02](#fr-sync-02)
+    - [FR-SYNC-03](#fr-sync-03)
+    - [FR-SYNC-04](#fr-sync-04)
+    - [FR-SYNC-05](#fr-sync-05)
+    - [FR-SYNC-06](#fr-sync-06)
+    - [FR-SYNC-07](#fr-sync-07)
+  - [扫描功能需求](#扫描功能需求)
+    - [FR-SCAN-01](#fr-scan-01)
+    - [FR-SCAN-02](#fr-scan-02)
+    - [FR-SCAN-03](#fr-scan-03)
+    - [FR-SCAN-04](#fr-scan-04)
+    - [FR-SCAN-05](#fr-scan-05)
+    - [FR-SCAN-06](#fr-scan-06)
+  - [状态功能需求](#状态功能需求)
+    - [FR-STA-01](#fr-sta-01)
+    - [FR-STA-02](#fr-sta-02)
+    - [FR-STA-03](#fr-sta-03)
+    - [FR-STA-04](#fr-sta-04)
+    - [FR-STA-05](#fr-sta-05)
+    - [FR-STA-06](#fr-sta-06)
+  - [看板功能需求](#看板功能需求)
+    - [FR-BOARD-01](#fr-board-01)
+    - [FR-BOARD-02](#fr-board-02)
+    - [FR-BOARD-03](#fr-board-03)
+    - [FR-BOARD-04](#fr-board-04)
+    - [FR-BOARD-05](#fr-board-05)
+    - [FR-BOARD-06](#fr-board-06)
+  - [看板详情功能需求](#看板详情功能需求)
+    - [FR-DETAIL-01](#fr-detail-01)
+    - [FR-DETAIL-02](#fr-detail-02)
+    - [FR-DETAIL-03](#fr-detail-03)
+    - [FR-DETAIL-04](#fr-detail-04)
+    - [FR-DETAIL-05](#fr-detail-05)
+  - [看板操作需求](#看板操作需求)
+    - [FR-OP-01](#fr-op-01)
+    - [FR-OP-02](#fr-op-02)
+    - [FR-OP-03](#fr-op-03)
+    - [FR-OP-04](#fr-op-04)
+    - [FR-OP-05](#fr-op-05)
+    - [FR-OP-06](#fr-op-06)
+    - [FR-OP-07](#fr-op-07)
+    - [FR-OP-08](#fr-op-08)
+    - [FR-OP-09](#fr-op-09)
+    - [FR-OP-10](#fr-op-10)
+    - [FR-OP-11](#fr-op-11)
+    - [FR-OP-12](#fr-op-12)
+  - [仓库操作功能需求](#仓库操作功能需求)
+    - [FR-REPO-01](#fr-repo-01)
+    - [FR-REPO-02](#fr-repo-02)
+    - [FR-REPO-03](#fr-repo-03)
+    - [FR-REPO-04](#fr-repo-04)
+    - [FR-REPO-05](#fr-repo-05)
+  - [安全功能需求](#安全功能需求)
+    - [FR-SAFE-01](#fr-safe-01)
+    - [FR-SAFE-02](#fr-safe-02)
+    - [FR-SAFE-03](#fr-safe-03)
+    - [FR-SAFE-04](#fr-safe-04)
+    - [FR-SAFE-05](#fr-safe-05)
+    - [FR-SAFE-06](#fr-safe-06)
+  - [运维功能需求](#运维功能需求)
+    - [FR-OPS-01](#fr-ops-01)
+    - [FR-OPS-02](#fr-ops-02)
+    - [FR-OPS-03](#fr-ops-03)
+    - [FR-OPS-04](#fr-ops-04)
+    - [FR-OPS-05](#fr-ops-05)
+    - [FR-OPS-06](#fr-ops-06)
+    - [FR-OPS-07](#fr-ops-07)
+    - [FR-OPS-08](#fr-ops-08)
+    - [FR-OPS-09](#fr-ops-09)
+  - [CI 功能需求](#ci-功能需求)
+    - [FR-CI-01](#fr-ci-01)
+    - [FR-CI-02](#fr-ci-02)
+    - [FR-CI-03](#fr-ci-03)
+    - [FR-CI-04](#fr-ci-04)
+    - [FR-CI-05](#fr-ci-05)
+  - [工作台功能需求](#工作台功能需求)
+    - [FR-WS-01](#fr-ws-01)
+    - [FR-WS-02](#fr-ws-02)
+    - [FR-WS-03](#fr-ws-03)
+    - [FR-WS-04](#fr-ws-04)
+    - [FR-WS-05](#fr-ws-05)
+  - [看板文件树功能需求](#看板文件树功能需求)
+    - [FR-TREE-01](#fr-tree-01)
+    - [FR-TREE-02](#fr-tree-02)
+    - [FR-TREE-03](#fr-tree-03)
+    - [FR-TREE-04](#fr-tree-04)
+    - [FR-TREE-05](#fr-tree-05)
+    - [FR-TREE-06](#fr-tree-06)
+  - [看板文件树目录功能需求](#看板文件树目录功能需求)
+    - [FR-FOLDER-01](#fr-folder-01)
+    - [FR-FOLDER-02](#fr-folder-02)
+    - [FR-FOLDER-03](#fr-folder-03)
+    - [FR-FOLDER-04](#fr-folder-04)
+    - [FR-FOLDER-05](#fr-folder-05)
+  - [看板底部操作按钮功能需求](#看板底部操作按钮功能需求)
+    - [FR-ACT-01](#fr-act-01)
+    - [FR-ACT-02](#fr-act-02)
+    - [FR-ACT-03](#fr-act-03)
+    - [FR-ACT-04](#fr-act-04)
+    - [FR-ACT-05](#fr-act-05)
+    - [FR-ACT-06](#fr-act-06)
+    - [FR-ACT-07](#fr-act-07)
+  - [组件卡片功能需求](#组件卡片功能需求)
+    - [FR-CARD-01](#fr-card-01)
+    - [FR-CARD-02](#fr-card-02)
+    - [FR-CARD-03](#fr-card-03)
+    - [FR-CARD-04](#fr-card-04)
+    - [FR-CARD-05](#fr-card-05)
+  - [右侧信息面板功能需求](#右侧信息面板功能需求)
+    - [FR-INFO-01](#fr-info-01)
+    - [FR-INFO-02](#fr-info-02)
+    - [FR-INFO-03](#fr-info-03)
+    - [FR-INFO-04](#fr-info-04)
+
+## 功能需求
+
+### FR-CFG-01
 
 - **需求编号**：FR-CFG-01
 - **需求名称**：首次启动向导
@@ -20,7 +155,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-CFG-02
+### FR-CFG-02
 
 - **需求编号**：FR-CFG-02
 - **需求名称**：“测试连接”返回认证结果、组织可见仓库数、权限范围
@@ -31,7 +166,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-CFG-03
+### FR-CFG-03
 
 - **需求编号**：FR-CFG-03
 - **需求名称**：Token 存 Windows Credential Manager
@@ -42,7 +177,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-CFG-04
+### FR-CFG-04
 
 - **需求编号**：FR-CFG-04
 - **需求名称**：Token 过期/401 时全局提示并在恢复后自动续跑
@@ -53,7 +188,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-CFG-05
+### FR-CFG-05
 
 - **需求编号**：FR-CFG-05
 - **需求名称**：代理/自签证书配置（系统代理默认、手动覆盖、证书信任选项）
@@ -64,7 +199,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-CFG-06
+### FR-CFG-06
 
 - **需求编号**：FR-CFG-06
 - **需求名称**：配置热更新（组织/根目录变更需确认影响范围并重扫）
@@ -75,7 +210,9 @@
 - **状态**：v1.1（非 v1.0）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-SYNC-01
+## 同步功能需求
+
+### FR-SYNC-01
 
 - **需求编号**：FR-SYNC-01
 - **需求名称**：同步组织仓库清单
@@ -86,7 +223,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-SYNC-02
+### FR-SYNC-02
 
 - **需求编号**：FR-SYNC-02
 - **需求名称**：同步已绑定/可见仓的分支与 Tag
@@ -97,7 +234,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-SYNC-03
+### FR-SYNC-03
 
 - **需求编号**：FR-SYNC-03
 - **需求名称**：首启立即执行一次组织同步
@@ -108,7 +245,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-SYNC-04
+### FR-SYNC-04
 
 - **需求编号**：FR-SYNC-04
 - **需求名称**：每轮同步记录 `sync_run`（总数/成功/失败/覆盖率/耗时）
@@ -119,7 +256,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-SYNC-05
+### FR-SYNC-05
 
 - **需求编号**：FR-SYNC-05
 - **需求名称**：远程仓删除/改名
@@ -130,7 +267,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-SYNC-06
+### FR-SYNC-06
 
 - **需求编号**：FR-SYNC-06
 - **需求名称**：增量策略以仓库 `updated_at` 水位为主
@@ -141,7 +278,25 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-SCAN-01
+### FR-SYNC-07
+
+- **需求编号**：FR-SYNC-07
+- **需求名称**：大工作区快照分页传输
+- **需求名称**：大工作区快照分页传输
+- **优先级**：P0
+- **描述**：工作台首次加载、刷新和操作后的快照读取，应在 Host 与前端之间分页传输组件数据，再由前端透明合并为完整快照；不增加用户手动翻页操作。每次传输须受现有单响应大小限制约束，不得通过提高该限制替代分页。单条组件或快照元数据无法放入一页时应返回明确错误，不得截断或静默丢弃数据。
+- **验收标准（AC）**：
+  1. 至少 1,095 个组件、完整序列化响应超过 2 MiB 的快照，可分多页完整传输和合并；组件及仓库信息、顺序、汇总计数与原始快照一致，每页完整桥接响应不超过现有上限。
+  2. 空快照、单页及多页快照均能正常加载；首次加载、手动刷新及操作后读取使用相同分页机制。
+  3. 分页期间快照被刷新、失效或并发读取覆盖时，不得合并不同版本或将不完整结果作为成功；应返回明确错误，由用户重试或有限次数重试。
+  4. 失败时应显示真实错误，不能将部分数据伪装成完整的真实工作区；已有操作安全基线不得在完整快照交付前错误地更新。
+  5. 保留既有非分页接口供旧调用方使用，并保持未配置工作区时的 Mock 行为。
+- **状态**：已实现；自动化覆盖大快照、空快照、过大单项和并发失效，真实目标工作区验收待执行。
+- **关联域**：`node --test ui\scripts\snapshot-pages.test.mjs`；`dotnet test tests\MbdGitTool.Host.Tests\MbdGitTool.Host.Tests.csproj --no-restore --filter FullyQualifiedName~Dispatch_SnapshotPages`
+
+## 扫描功能需求
+
+### FR-SCAN-01
 
 - **需求编号**：FR-SCAN-01
 - **需求名称**：遍历 workspace_root 的直接子目录，识别“git 仓 + origin 匹配 Gitea 同名仓”
@@ -152,7 +307,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-SCAN-02
+### FR-SCAN-02
 
 - **需求编号**：FR-SCAN-02
 - **需求名称**：采集单仓
@@ -163,7 +318,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-SCAN-03
+### FR-SCAN-03
 
 - **需求编号**：FR-SCAN-03
 - **需求名称**：扫描不得写仓库
@@ -174,7 +329,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-SCAN-04
+### FR-SCAN-04
 
 - **需求编号**：FR-SCAN-04
 - **需求名称**：分层扫描
@@ -185,7 +340,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-SCAN-05
+### FR-SCAN-05
 
 - **需求编号**：FR-SCAN-05
 - **需求名称**：关系判定前必须保证 remote-tracking ref 新鲜
@@ -196,7 +351,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-SCAN-06
+### FR-SCAN-06
 
 - **需求编号**：FR-SCAN-06
 - **需求名称**：长路径、大小写、reparse point、网络盘检测与告警
@@ -207,7 +362,9 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-STA-01
+## 状态功能需求
+
+### FR-STA-01
 
 - **需求编号**：FR-STA-01
 - **需求名称**：14 个单仓主状态 + 正交标记 + 组件聚合
@@ -218,7 +375,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-STA-02
+### FR-STA-02
 
 - **需求编号**：FR-STA-02
 - **需求名称**：数据不可用一律 UNKNOWN/STALE
@@ -229,7 +386,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-STA-03
+### FR-STA-03
 
 - **需求编号**：FR-STA-03
 - **需求名称**：关系判定用 compare_ref 与 merge-base
@@ -240,7 +397,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-STA-04
+### FR-STA-04
 
 - **需求编号**：FR-STA-04
 - **需求名称**：状态记录带 `calc_at`/`data_source`/`error_code`/`is_stale`
@@ -251,7 +408,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-STA-05
+### FR-STA-05
 
 - **需求编号**：FR-STA-05
 - **需求名称**：操作完成 ≤2s 回写
@@ -262,7 +419,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-STA-06
+### FR-STA-06
 
 - **需求编号**：FR-STA-06
 - **需求名称**：组件四仓 Tag 一致性无条件计算（不依赖“基线模式”）
@@ -273,7 +430,9 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-BOARD-01
+## 看板功能需求
+
+### FR-BOARD-01
 
 - **需求编号**：FR-BOARD-01
 - **需求名称**：默认视图 = 工作台左侧组件卡片列表（参考图为准），不再有“表格默认/卡片可选”
@@ -284,7 +443,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-BOARD-02
+### FR-BOARD-02
 
 - **需求编号**：FR-BOARD-02
 - **需求名称**：工作台搜索与筛选
@@ -295,7 +454,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-BOARD-03
+### FR-BOARD-03
 
 - **需求编号**：FR-BOARD-03
 - **需求名称**：工作台七态齐备
@@ -306,7 +465,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-BOARD-04
+### FR-BOARD-04
 
 - **需求编号**：FR-BOARD-04
 - **需求名称**：组件级批量操作入口
@@ -317,7 +476,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-BOARD-05
+### FR-BOARD-05
 
 - **需求编号**：FR-BOARD-05
 - **需求名称**：数据新鲜度展示（本地/远程分源）与手动刷新（标题区与状态栏各一处入口）
@@ -328,7 +487,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-BOARD-06
+### FR-BOARD-06
 
 - **需求编号**：FR-BOARD-06
 - **需求名称**：未绑定仓库入口（菜单栏/标题区入口 → 抽屉）
@@ -339,7 +498,9 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-DETAIL-01
+## 看板详情功能需求
+
+### FR-DETAIL-01
 
 - **需求编号**：FR-DETAIL-01
 - **需求名称**：组件详情
@@ -350,7 +511,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-DETAIL-02
+### FR-DETAIL-02
 
 - **需求编号**：FR-DETAIL-02
 - **需求名称**：单仓详情
@@ -361,7 +522,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-DETAIL-03
+### FR-DETAIL-03
 
 - **需求编号**：FR-DETAIL-03
 - **需求名称**：单仓详情文件 Tab 复用文件树规则
@@ -372,7 +533,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-DETAIL-04
+### FR-DETAIL-04
 
 - **需求编号**：FR-DETAIL-04
 - **需求名称**：四仓分支不一致时（卡片与信息面板）显示 Impl 分支为主 + “分支不一致”角标 + 四仓对照
@@ -383,7 +544,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-DETAIL-05
+### FR-DETAIL-05
 
 - **需求编号**：FR-DETAIL-05
 - **需求名称**：右键菜单
@@ -394,7 +555,9 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OP-01
+## 看板操作需求
+
+### FR-OP-01
 
 - **需求编号**：FR-OP-01
 - **需求名称**：批量 Clone
@@ -405,7 +568,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OP-02
+### FR-OP-02
 
 - **需求编号**：FR-OP-02
 - **需求名称**：批量 Pull/Fetch
@@ -416,7 +579,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OP-03
+### FR-OP-03
 
 - **需求编号**：FR-OP-03
 - **需求名称**：批量 Checkout 分支
@@ -427,7 +590,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OP-04
+### FR-OP-04
 
 - **需求编号**：FR-OP-04
 - **需求名称**：批量切 Tag（暂定 D-029）
@@ -438,7 +601,7 @@
 - **状态**：暂缓（D-029，不参与 v1.0 验收）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OP-05
+### FR-OP-05
 
 - **需求编号**：FR-OP-05
 - **需求名称**：受控 SYNC（“用远程覆盖本地”）
@@ -449,7 +612,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OP-06
+### FR-OP-06
 
 - **需求编号**：FR-OP-06
 - **需求名称**：本地删除
@@ -460,7 +623,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OP-07
+### FR-OP-07
 
 - **需求编号**：FR-OP-07
 - **需求名称**：CREATE 分支
@@ -471,7 +634,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OP-08
+### FR-OP-08
 
 - **需求编号**：FR-OP-08
 - **需求名称**：任务中心
@@ -482,7 +645,7 @@
 - **状态**：部分实现（边界/证据见 README 已知限制）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OP-09
+### FR-OP-09
 
 - **需求编号**：FR-OP-09
 - **需求名称**：操作审计
@@ -493,7 +656,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OP-10
+### FR-OP-10
 
 - **需求编号**：FR-OP-10
 - **需求名称**：操作互斥
@@ -504,7 +667,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OP-11
+### FR-OP-11
 
 - **需求编号**：FR-OP-11
 - **需求名称**：恢复操作
@@ -515,7 +678,7 @@
 - **状态**：部分实现（边界/证据见 README 已知限制）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OP-12
+### FR-OP-12
 
 - **需求编号**：FR-OP-12
 - **需求名称**：组件纳入/移出管理
@@ -526,7 +689,9 @@
 - **状态**：部分实现（边界/证据见 README 已知限制）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-REPO-01
+## 仓库操作功能需求
+
+### FR-REPO-01
 
 - **需求编号**：FR-REPO-01
 - **需求名称**：Fetch / Pull（ff-only）/ Checkout 分支或 Tag
@@ -537,7 +702,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-REPO-02
+### FR-REPO-02
 
 - **需求编号**：FR-REPO-02
 - **需求名称**：Push
@@ -548,7 +713,7 @@
 - **状态**：部分实现（边界/证据见 README 已知限制）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-REPO-03
+### FR-REPO-03
 
 - **需求编号**：FR-REPO-03
 - **需求名称**：Commit（最小化）
@@ -559,7 +724,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-REPO-04
+### FR-REPO-04
 
 - **需求编号**：FR-REPO-04
 - **需求名称**：Reset（保留/混合/硬）——v1.1 再做，且必须先备份 ref
@@ -570,7 +735,7 @@
 - **状态**：v1.1（非 v1.0）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-REPO-05
+### FR-REPO-05
 
 - **需求编号**：FR-REPO-05
 - **需求名称**：状态修复类操作
@@ -581,7 +746,9 @@
 - **状态**：部分实现（边界/证据见 README 已知限制）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-SAFE-01
+## 安全功能需求
+
+### FR-SAFE-01
 
 - **需求编号**：FR-SAFE-01
 - **需求名称**：破坏性操作前展示丢失内容并强确认
@@ -592,7 +759,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-SAFE-02
+### FR-SAFE-02
 
 - **需求编号**：FR-SAFE-02
 - **需求名称**：删除仅本地
@@ -603,7 +770,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-SAFE-03
+### FR-SAFE-03
 
 - **需求编号**：FR-SAFE-03
 - **需求名称**：Token/日志脱敏
@@ -614,7 +781,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-SAFE-04
+### FR-SAFE-04
 
 - **需求编号**：FR-SAFE-04
 - **需求名称**：写操作全部走写前 journal + 崩溃恢复 reconcile（pre/expect/post 推断，禁止猜测成功）
@@ -625,7 +792,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-SAFE-05
+### FR-SAFE-05
 
 - **需求编号**：FR-SAFE-05
 - **需求名称**：危险扩展名与路径穿越防护
@@ -636,7 +803,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-SAFE-06
+### FR-SAFE-06
 
 - **需求编号**：FR-SAFE-06
 - **需求名称**：启动时扫描既有仓库 `.git/config`/`insteadOf`/URL 中的凭据并告警（不自动改用户配置）
@@ -647,7 +814,9 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OPS-01
+## 运维功能需求
+
+### FR-OPS-01
 
 - **需求编号**：FR-OPS-01
 - **需求名称**：应用内通知中心（从菜单栏「帮助/通知」或标题区铃铛进入的右侧抽屉，不占工作台区域）
@@ -658,7 +827,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OPS-02
+### FR-OPS-02
 
 - **需求编号**：FR-OPS-02
 - **需求名称**：日志与诊断（从菜单栏「工具 → 日志与诊断」进入的二级页面/抽屉）
@@ -669,7 +838,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OPS-03
+### FR-OPS-03
 
 - **需求编号**：FR-OPS-03
 - **需求名称**：设置（从菜单栏「设置」或标题区齿轮进入的抽屉/二级页面）
@@ -680,7 +849,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OPS-04
+### FR-OPS-04
 
 - **需求编号**：FR-OPS-04
 - **需求名称**：单实例锁
@@ -691,7 +860,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OPS-05
+### FR-OPS-05
 
 - **需求编号**：FR-OPS-05
 - **需求名称**：状态栏双段信息
@@ -702,7 +871,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OPS-06
+### FR-OPS-06
 
 - **需求编号**：FR-OPS-06
 - **需求名称**：数据库 schema 版本 + 迁移 + 迁移前自动备份 + 损坏检测与重建（重建只需重扫）
@@ -713,7 +882,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OPS-07
+### FR-OPS-07
 
 - **需求编号**：FR-OPS-07
 - **需求名称**：自动更新（v1.1）
@@ -724,7 +893,7 @@
 - **状态**：v1.1（非 v1.0）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OPS-08
+### FR-OPS-08
 
 - **需求编号**：FR-OPS-08
 - **需求名称**：首启编排与就绪门控
@@ -735,7 +904,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-OPS-09
+### FR-OPS-09
 
 - **需求编号**：FR-OPS-09
 - **需求名称**：错误码表（前缀 CFG/SYNC/SCAN/STATE/OP/FS/NET/GIT/SEC）与用户可读文案
@@ -746,7 +915,9 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-CI-01
+## CI 功能需求
+
+### FR-CI-01
 
 - **需求编号**：FR-CI-01
 - **需求名称**：10 个 CI 锚点占位
@@ -757,7 +928,7 @@
 - **状态**：占位/预留（v1.0 仅设计落点）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-CI-02
+### FR-CI-02
 
 - **需求编号**：FR-CI-02
 - **需求名称**：CI 数据契约与 CI_UPDATED 事件
@@ -768,7 +939,7 @@
 - **状态**：占位/预留（v1.0 仅设计落点）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-CI-03
+### FR-CI-03
 
 - **需求编号**：FR-CI-03
 - **需求名称**：CI 独立通道
@@ -779,7 +950,7 @@
 - **状态**：占位/预留（v1.0 仅设计落点）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-CI-04
+### FR-CI-04
 
 - **需求编号**：FR-CI-04
 - **需求名称**：无 CI 时显示“CI 未接入”统一空态组件，禁止裸 TODO/白块
@@ -790,7 +961,7 @@
 - **状态**：占位/预留（v1.0 仅设计落点）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-CI-05
+### FR-CI-05
 
 - **需求编号**：FR-CI-05
 - **需求名称**：`ci_status` 表 + `ci.*` 配置键 + 事件类型在 v1 建好（空数据）
@@ -801,7 +972,9 @@
 - **状态**：占位/预留（v1.0 仅设计落点）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-WS-01
+## 工作台功能需求
+
+### FR-WS-01
 
 - **需求编号**：FR-WS-01
 - **需求名称**：主界面 7 区域固定且顺序不可交换（上→下、左→右）
@@ -812,7 +985,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-WS-02
+### FR-WS-02
 
 - **需求编号**：FR-WS-02
 - **需求名称**：尺寸与缩放
@@ -823,7 +996,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-WS-03
+### FR-WS-03
 
 - **需求编号**：FR-WS-03
 - **需求名称**：视图切换
@@ -834,7 +1007,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-WS-04
+### FR-WS-04
 
 - **需求编号**：FR-WS-04
 - **需求名称**：二级入口全部经菜单栏或标题区进入，不设旧 App Shell 左侧图标导航
@@ -845,7 +1018,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-WS-05
+### FR-WS-05
 
 - **需求编号**：FR-WS-05
 - **需求名称**：键盘与可访问性
@@ -856,7 +1029,9 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-TREE-01
+## 看板文件树功能需求
+
+### FR-TREE-01
 
 - **需求编号**：FR-TREE-01
 - **需求名称**：读取目录
@@ -867,7 +1042,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-TREE-02
+### FR-TREE-02
 
 - **需求编号**：FR-TREE-02
 - **需求名称**：四仓 2×2 固定
@@ -878,7 +1053,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-TREE-03
+### FR-TREE-03
 
 - **需求编号**：FR-TREE-03
 - **需求名称**：双击打开
@@ -889,7 +1064,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-TREE-04
+### FR-TREE-04
 
 - **需求编号**：FR-TREE-04
 - **需求名称**：只读与路径安全
@@ -900,7 +1075,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-TREE-05
+### FR-TREE-05
 
 - **需求编号**：FR-TREE-05
 - **需求名称**：节点状态标记
@@ -911,7 +1086,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-TREE-06
+### FR-TREE-06
 
 - **需求编号**：FR-TREE-06
 - **需求名称**：文件树右键菜单仅只读项
@@ -922,7 +1097,9 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-FOLDER-01
+## 看板文件树目录功能需求
+
+### FR-FOLDER-01
 
 - **需求编号**：FR-FOLDER-01
 - **需求名称**：文件夹视图结构
@@ -933,7 +1110,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-FOLDER-02
+### FR-FOLDER-02
 
 - **需求编号**：FR-FOLDER-02
 - **需求名称**：文件夹视图交互
@@ -944,7 +1121,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-FOLDER-03
+### FR-FOLDER-03
 
 - **需求编号**：FR-FOLDER-03
 - **需求名称**：文件夹视图状态标记
@@ -955,7 +1132,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-FOLDER-04
+### FR-FOLDER-04
 
 - **需求编号**：FR-FOLDER-04
 - **需求名称**：文件夹视图过滤
@@ -966,7 +1143,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-FOLDER-05
+### FR-FOLDER-05
 
 - **需求编号**：FR-FOLDER-05
 - **需求名称**：文件夹视图与工作台切换
@@ -977,7 +1154,9 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-ACT-01
+## 看板底部操作按钮功能需求
+
+### FR-ACT-01
 
 - **需求编号**：FR-ACT-01
 - **需求名称**：按钮固定 5 个且文案/顺序与参考图一致
@@ -988,7 +1167,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-ACT-02
+### FR-ACT-02
 
 - **需求编号**：FR-ACT-02
 - **需求名称**：底部按钮可用性严格取矩阵
@@ -999,7 +1178,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-ACT-03
+### FR-ACT-03
 
 - **需求编号**：FR-ACT-03
 - **需求名称**：前置条件
@@ -1010,7 +1189,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-ACT-04
+### FR-ACT-04
 
 - **需求编号**：FR-ACT-04
 - **需求名称**：确认与安全
@@ -1021,7 +1200,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-ACT-05
+### FR-ACT-05
 
 - **需求编号**：FR-ACT-05
 - **需求名称**：进行中/失败
@@ -1032,7 +1211,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-ACT-06
+### FR-ACT-06
 
 - **需求编号**：FR-ACT-06
 - **需求名称**：完成后回写
@@ -1043,7 +1222,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-ACT-07
+### FR-ACT-07
 
 - **需求编号**：FR-ACT-07
 - **需求名称**：版本门禁（禁止可点但无效果）
@@ -1054,7 +1233,9 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-CARD-01
+## 组件卡片功能需求
+
+### FR-CARD-01
 
 - **需求编号**：FR-CARD-01
 - **需求名称**：组件卡片内容（左列 C 区，宽随栏宽 220–360px、高 ≥72px，底色中性）
@@ -1065,7 +1246,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-CARD-02
+### FR-CARD-02
 
 - **需求编号**：FR-CARD-02
 - **需求名称**：选中与联动
@@ -1076,7 +1257,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-CARD-03
+### FR-CARD-03
 
 - **需求编号**：FR-CARD-03
 - **需求名称**：列表规模与检索
@@ -1087,7 +1268,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-CARD-04
+### FR-CARD-04
 
 - **需求编号**：FR-CARD-04
 - **需求名称**：批量入口（不破坏参考图布局）
@@ -1098,7 +1279,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-CARD-05
+### FR-CARD-05
 
 - **需求编号**：FR-CARD-05
 - **需求名称**：卡片区七态 + 刷新
@@ -1109,7 +1290,9 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-INFO-01
+## 右侧信息面板功能需求
+
+### FR-INFO-01
 
 - **需求编号**：FR-INFO-01
 - **需求名称**：右侧信息面板 E 区（宽 220–320px，纵向滚动，字段不得横向溢出）
@@ -1120,7 +1303,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-INFO-02
+### FR-INFO-02
 
 - **需求编号**：FR-INFO-02
 - **需求名称**：空态与一致性
@@ -1131,7 +1314,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-INFO-03
+### FR-INFO-03
 
 - **需求编号**：FR-INFO-03
 - **需求名称**：构建状态区（CI 通道 B）
@@ -1142,7 +1325,7 @@
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
 
-## FR-INFO-04
+### FR-INFO-04
 
 - **需求编号**：FR-INFO-04
 - **需求名称**：信息新鲜度

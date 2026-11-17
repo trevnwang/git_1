@@ -953,10 +953,10 @@ function applySnapshotHeader(snapshot: SnapshotDto, options: { mockFallback: boo
   state.fallbackReason = options.reason ?? ''
   const components = snapshot.components.map(mapComponent)
   state.snapshotEmpty = components.length === 0
-  if (components.length > 0) {
-    state.components = components
-  } else if (state.components.length === 0) {
-    state.components = [mapComponent(mock.mockSnapshot().components[0])]
+  state.components = components
+  if (components.length === 0) {
+    state.selectedComponentId = ''
+    resetCaches()
   }
   const repos = state.components.reduce((sum, component) => sum + component.repos.length, 0)
   state.counts = {
@@ -1086,8 +1086,7 @@ async function refresh(): Promise<void> {
   }
   notify('正在重新扫描本地仓库…（大工作区约 10–20s）')
   try {
-    await api.refresh()
-    const snapshot = await api.getSnapshot()
+    const snapshot = (await api.refresh()) ?? (await api.getSnapshot())
     applySnapshot(snapshot, { mockFallback: snapshot.source === 'mock' })
     if (keepId) {
       state.selectedComponentId = keepId
@@ -1770,12 +1769,7 @@ async function refreshSnapshot(): Promise<void> {
     return
   }
   try {
-    try {
-      await api.refresh()
-    } catch {
-      // refresh 只回 ack 或 M1 未实现均可容忍；后续 getSnapshot 才是事实源。
-    }
-    const snapshot = await api.getSnapshot()
+    const snapshot = (await api.refresh()) ?? (await api.getSnapshot())
     applySnapshotHeader(snapshot, { mockFallback: snapshot.source === 'mock' })
     const component = selectedComponent()
     if (component.id && !repoOf(component, state.focusedRepoType)) {

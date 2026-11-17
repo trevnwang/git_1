@@ -32,16 +32,18 @@ public sealed class HostCommandRouter : IDisposable
         new Dictionary<string, TimeSpan>(StringComparer.Ordinal)
         {
             ["getSnapshot"] = TimeSpan.FromSeconds(45),
-    ["getConfig"] = TimeSpan.FromSeconds(5),
-    ["saveConfig"] = TimeSpan.FromSeconds(10),
-    ["testGitea"] = TimeSpan.FromSeconds(45),
-    ["restartApp"] = TimeSpan.FromSeconds(5),
-    ["bindComponent"] = TimeSpan.FromSeconds(45),
-    ["unbindComponent"] = TimeSpan.FromSeconds(10),
-    ["getComponentManagement"] = TimeSpan.FromSeconds(5),
-    ["getDeletePending"] = TimeSpan.FromSeconds(5),
-    ["cancelDeletePending"] = TimeSpan.FromSeconds(10),
-    ["undoCreate"] = TimeSpan.FromSeconds(60),
+            ["getSnapshotPage"] = TimeSpan.FromSeconds(120),
+            ["completeSnapshotPages"] = TimeSpan.FromSeconds(5),
+            ["getConfig"] = TimeSpan.FromSeconds(5),
+            ["saveConfig"] = TimeSpan.FromSeconds(10),
+            ["testGitea"] = TimeSpan.FromSeconds(45),
+            ["restartApp"] = TimeSpan.FromSeconds(5),
+            ["bindComponent"] = TimeSpan.FromSeconds(45),
+            ["unbindComponent"] = TimeSpan.FromSeconds(10),
+            ["getComponentManagement"] = TimeSpan.FromSeconds(5),
+            ["getDeletePending"] = TimeSpan.FromSeconds(5),
+            ["cancelDeletePending"] = TimeSpan.FromSeconds(10),
+            ["undoCreate"] = TimeSpan.FromSeconds(60),
             ["refresh"] = TimeSpan.FromSeconds(120),
             ["getComponentDetail"] = TimeSpan.FromSeconds(45),
             ["getRepoDetail"] = TimeSpan.FromSeconds(10),
@@ -96,6 +98,8 @@ public sealed class HostCommandRouter : IDisposable
     private readonly SemaphoreSlim _ioGate = new(4, 4);
     private readonly CancellationTokenSource _lifetime = new();
     private volatile SnapshotIndex? _deliveredIndex;
+    private readonly object _snapshotPageLock = new();
+    private SnapshotPageSession? _snapshotPageSession;
     private bool _disposed;
 
     public HostCommandRouter(
@@ -344,573 +348,617 @@ public sealed class HostCommandRouter : IDisposable
     {
         switch (method)
         {
+            case "getSnapshotPage":
+                {
+                    var args = ParseParams<SnapshotPageParams>(parameters);
+                    if (args.Offset < 0 || args.Limit is < 1 or > 100 || (args.Refresh && args.SnapshotId is not null))
+                        return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "快照分页参数无效");
+                    if (args.SnapshotId is null)
+                    {
+                        if (args.Offset != 0)
+                            return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "首次读取快照必须从第 0 项开始");
+                        var original = args.Refresh
+                            ? await _snapshots.RefreshAsync(cancellationToken).ConfigureAwait(false)
+                            : await _snapshots.GetSnapshotAsync(cancellationToken).ConfigureAwait(false);
+                        if (args.Refresh) InvalidateCaches();
+                        var filtered = ApplyManagementFilter(original);
+                        lock (_snapshotPageLock)
+                        {
+                            if (!ReferenceEquals(_snapshots.Current, original))
+                                return CommandResult.Failure(BridgeErrorCodes.ConcurrentChange, "快照已发生变化，请重新加载");
+                            _snapshotPageSession = new SnapshotPageSession(Guid.NewGuid().ToString("N"), original, filtered);
+                            return GetSnapshotPage(_snapshotPageSession, args.Offset, args.Limit);
+                        }
+                    }
+                    lock (_snapshotPageLock)
+                    {
+                        var session = _snapshotPageSession;
+                        if (session is null || session.Id != args.SnapshotId || !ReferenceEquals(_snapshots.Current, session.Original))
+                            return CommandResult.Failure(BridgeErrorCodes.ConcurrentChange, "分页快照已失效，请重新加载");
+                        return GetSnapshotPage(session, args.Offset, args.Limit);
+                    }
+                }
+            case "completeSnapshotPages":
+                {
+                    var args = ParseParams<SnapshotPageParams>(parameters);
+                    lock (_snapshotPageLock)
+                    {
+                        var session = _snapshotPageSession;
+                        if (session is null || session.Id != args.SnapshotId || !session.Complete ||
+                            !ReferenceEquals(_snapshots.Current, session.Original))
+                            return CommandResult.Failure(BridgeErrorCodes.ConcurrentChange, "分页快照未完整读取或已失效，请重新加载");
+                        _deliveredIndex = SnapshotIndex.Build(session.Original);
+                        _snapshotPageSession = null;
+                        return CommandResult.Success(new { completed = true });
+                    }
+                }
             case "getSnapshot":
-            {
-                var snapshot = ApplyManagementFilter(await _snapshots.GetSnapshotAsync(cancellationToken).ConfigureAwait(false));
-                // 记录“用户实际看到的快照”，写操作 CAS 以它为基线（AC-SAFE-15）。
-                _deliveredIndex = _snapshots.Index;
-                return CommandResult.Success(snapshot);
-            }
+                {
+                    var snapshot = ApplyManagementFilter(await _snapshots.GetSnapshotAsync(cancellationToken).ConfigureAwait(false));
+                    // 记录“用户实际看到的快照”，写操作 CAS 以它为基线（AC-SAFE-15）。
+                    _deliveredIndex = _snapshots.Index;
+                    return CommandResult.Success(snapshot);
+                }
 
             case "refresh":
-            {
-                var snapshot = ApplyManagementFilter(await _snapshots.RefreshAsync(cancellationToken).ConfigureAwait(false));
-                _deliveredIndex = _snapshots.Index;
-                InvalidateCaches();
-                return CommandResult.Success(snapshot);
-            }
+                {
+                    var snapshot = ApplyManagementFilter(await _snapshots.RefreshAsync(cancellationToken).ConfigureAwait(false));
+                    _deliveredIndex = _snapshots.Index;
+                    InvalidateCaches();
+                    return CommandResult.Success(snapshot);
+                }
 
             case "bindComponent":
-            {
-                var parsedBind = ParseParams<BindComponentParams>(parameters);
-                var ids = parsedBind.ComponentId?.Trim();
-                var display = parsedBind.DisplayName;
-                var (ok, error, missing, displayName) = await _management.BindAsync(ids, display, cancellationToken).ConfigureAwait(false);
-                if (!ok) return CommandResult.Failure(error!);
-                _audit.Record("COMPONENT_BIND", ids, null, null, null, null, true, null, 0,
-                    actor: Environment.UserName, requestId: Guid.NewGuid().ToString("N"), result: "OK");
-                return CommandResult.Success(new
                 {
-                    componentId = ids,
-                    displayName = displayName ?? ids,
-                    isManaged = true,
-                    isDeleted = false,
-                    missingRepos = missing
-                });
-            }
+                    var parsedBind = ParseParams<BindComponentParams>(parameters);
+                    var ids = parsedBind.ComponentId?.Trim();
+                    var display = parsedBind.DisplayName;
+                    var (ok, error, missing, displayName) = await _management.BindAsync(ids, display, cancellationToken).ConfigureAwait(false);
+                    if (!ok) return CommandResult.Failure(error!);
+                    _audit.Record("COMPONENT_BIND", ids, null, null, null, null, true, null, 0,
+                        actor: Environment.UserName, requestId: Guid.NewGuid().ToString("N"), result: "OK");
+                    return CommandResult.Success(new
+                    {
+                        componentId = ids,
+                        displayName = displayName ?? ids,
+                        isManaged = true,
+                        isDeleted = false,
+                        missingRepos = missing
+                    });
+                }
 
             case "unbindComponent":
-            {
-                var parsedUnbind = ParseParams<UnbindComponentParams>(parameters);
-                var componentId = parsedUnbind.ComponentId?.Trim();
-                var mode = parsedUnbind.Mode?.Trim().ToUpperInvariant();
-                if (mode == "LOCAL_DELETE")
                 {
-                    if (string.IsNullOrWhiteSpace(componentId))
-                        return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "缺少 componentId");
-                    if (!string.Equals(parsedUnbind.ConfirmText?.Trim(), componentId, StringComparison.Ordinal))
-                        return CommandResult.Failure(BridgeErrorCodes.ConfirmRequired, "LOCAL_DELETE 需输入组件 ID 强确认");
-                    var batchParams = new RunBatchParams(
-                        Kind: "DELETE",
-                        ComponentIds: new[] { componentId },
-                        RepoTypes: new[] { "DESIGN", "IMPL", "MIL", "SIL" },
-                        Args: new Dictionary<string, System.Text.Json.JsonElement>
+                    var parsedUnbind = ParseParams<UnbindComponentParams>(parameters);
+                    var componentId = parsedUnbind.ComponentId?.Trim();
+                    var mode = parsedUnbind.Mode?.Trim().ToUpperInvariant();
+                    if (mode == "LOCAL_DELETE")
+                    {
+                        if (string.IsNullOrWhiteSpace(componentId))
+                            return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "缺少 componentId");
+                        if (!string.Equals(parsedUnbind.ConfirmText?.Trim(), componentId, StringComparison.Ordinal))
+                            return CommandResult.Failure(BridgeErrorCodes.ConfirmRequired, "LOCAL_DELETE 需输入组件 ID 强确认");
+                        var batchParams = new RunBatchParams(
+                            Kind: "DELETE",
+                            ComponentIds: new[] { componentId },
+                            RepoTypes: new[] { "DESIGN", "IMPL", "MIL", "SIL" },
+                            Args: new Dictionary<string, System.Text.Json.JsonElement>
+                            {
+                                ["confirm"] = System.Text.Json.JsonSerializer.SerializeToElement(true),
+                                ["confirmText"] = System.Text.Json.JsonSerializer.SerializeToElement(componentId),
+                            });
+                        var accepted = _jobs.RunBatch(batchParams);
+                        if (!accepted.Ok) return accepted;
+                        var acceptedData = accepted.Data;
+                        var jobId = acceptedData?.GetType().GetProperty("JobId")?.GetValue(acceptedData)?.ToString();
+                        if (string.IsNullOrWhiteSpace(jobId))
+                            return CommandResult.Failure(BridgeErrorCodes.Internal, "DELETE 作业未返回 jobId");
+                        JobDto? job = null;
+                        for (var i = 0; i < 240; i++)
                         {
-                            ["confirm"] = System.Text.Json.JsonSerializer.SerializeToElement(true),
-                            ["confirmText"] = System.Text.Json.JsonSerializer.SerializeToElement(componentId),
-                        });
-                    var accepted = _jobs.RunBatch(batchParams);
-                    if (!accepted.Ok) return accepted;
-                    var acceptedData = accepted.Data;
-                    var jobId = acceptedData?.GetType().GetProperty("JobId")?.GetValue(acceptedData)?.ToString();
-                    if (string.IsNullOrWhiteSpace(jobId))
-                        return CommandResult.Failure(BridgeErrorCodes.Internal, "DELETE 作业未返回 jobId");
-                    JobDto? job = null;
-                    for (var i = 0; i < 240; i++)
-                    {
-                        var polled = _jobs.GetJob(new GetJobParams(jobId));
-                        if (!polled.Ok) return polled;
-                        job = polled.Data as JobDto;
-                        if (job is not null && job.State is "SUCCESS" or "PARTIAL" or "FAILED" or "CANCELED" or "INTERRUPTED") break;
-                        await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+                            var polled = _jobs.GetJob(new GetJobParams(jobId));
+                            if (!polled.Ok) return polled;
+                            job = polled.Data as JobDto;
+                            if (job is not null && job.State is "SUCCESS" or "PARTIAL" or "FAILED" or "CANCELED" or "INTERRUPTED") break;
+                            await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+                        }
+                        if (job is null) return CommandResult.Failure(BridgeErrorCodes.Timeout, "DELETE 作业等待超时");
+                        var allDeleted = job.Items.All(item => item.State is "OK" or "SKIPPED");
+                        if (!allDeleted || job.State != "SUCCESS")
+                        {
+                            _audit.Record("COMPONENT_UNBIND", componentId, null, null, null, null, false,
+                                BridgeErrorCodes.DeletePartial, 0, actor: Environment.UserName,
+                                requestId: Guid.NewGuid().ToString("N"), jobId: jobId, result: "PARTIAL");
+                            return CommandResult.Failure(new BridgeError(
+                                BridgeErrorCodes.DeletePartial,
+                                $"本地删除部分失败（{job.Items.Count(item => item.State is "OK" or "SKIPPED")}/{job.Items.Count} 成功）；组件保持纳管，未标记已移出",
+                                new Dictionary<string, object?> { ["jobId"] = jobId, ["state"] = job.State, ["items"] = job.Items }));
+                        }
+                        var (markOk, markError) = _management.MarkDeleted(componentId);
+                        if (!markOk) return CommandResult.Failure(markError!);
+                        _audit.Record("COMPONENT_UNBIND", componentId, null, null, null, null, true,
+                            null, 0, actor: Environment.UserName, requestId: Guid.NewGuid().ToString("N"), jobId: jobId, result: "OK");
+                        return CommandResult.Success(new { componentId, mode = "LOCAL_DELETE", jobId, state = job.State, isManaged = false, isDeleted = true, items = job.Items });
                     }
-                    if (job is null) return CommandResult.Failure(BridgeErrorCodes.Timeout, "DELETE 作业等待超时");
-                    var allDeleted = job.Items.All(item => item.State is "OK" or "SKIPPED");
-                    if (!allDeleted || job.State != "SUCCESS")
-                    {
-                        _audit.Record("COMPONENT_UNBIND", componentId, null, null, null, null, false,
-                            BridgeErrorCodes.DeletePartial, 0, actor: Environment.UserName,
-                            requestId: Guid.NewGuid().ToString("N"), jobId: jobId, result: "PARTIAL");
-                        return CommandResult.Failure(new BridgeError(
-                            BridgeErrorCodes.DeletePartial,
-                            $"本地删除部分失败（{job.Items.Count(item => item.State is "OK" or "SKIPPED")}/{job.Items.Count} 成功）；组件保持纳管，未标记已移出",
-                            new Dictionary<string, object?> { ["jobId"] = jobId, ["state"] = job.State, ["items"] = job.Items }));
-                    }
-                    var (markOk, markError) = _management.MarkDeleted(componentId);
-                    if (!markOk) return CommandResult.Failure(markError!);
-                    _audit.Record("COMPONENT_UNBIND", componentId, null, null, null, null, true,
-                        null, 0, actor: Environment.UserName, requestId: Guid.NewGuid().ToString("N"), jobId: jobId, result: "OK");
-                    return CommandResult.Success(new { componentId, mode = "LOCAL_DELETE", jobId, state = job.State, isManaged = false, isDeleted = true, items = job.Items });
+                    if (mode is not (null or "STOP_MANAGE"))
+                        return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "mode 必须是 STOP_MANAGE 或 LOCAL_DELETE");
+                    var (ok, error) = _management.StopManage(componentId);
+                    if (!ok) return CommandResult.Failure(error!);
+                    _audit.Record("COMPONENT_UNBIND", componentId, null, null, null, null, true, null, 0,
+                        actor: Environment.UserName, requestId: Guid.NewGuid().ToString("N"), result: "STOP_MANAGE");
+                    return CommandResult.Success(new { componentId, mode = "STOP_MANAGE", isManaged = false, isDeleted = false });
                 }
-                if (mode is not (null or "STOP_MANAGE"))
-                    return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "mode 必须是 STOP_MANAGE 或 LOCAL_DELETE");
-                var (ok, error) = _management.StopManage(componentId);
-                if (!ok) return CommandResult.Failure(error!);
-                _audit.Record("COMPONENT_UNBIND", componentId, null, null, null, null, true, null, 0,
-                    actor: Environment.UserName, requestId: Guid.NewGuid().ToString("N"), result: "STOP_MANAGE");
-                return CommandResult.Success(new { componentId, mode = "STOP_MANAGE", isManaged = false, isDeleted = false });
-            }
 
             case "undoCreate":
-            {
-                var parsedUndo = ParseParams<UndoCreateParams>(parameters);
-                return _jobs.RunCreateUndo(parsedUndo.JobId);
-            }
+                {
+                    var parsedUndo = ParseParams<UndoCreateParams>(parameters);
+                    return _jobs.RunCreateUndo(parsedUndo.JobId);
+                }
             case "getComponentManagement":
                 return CommandResult.Success(new { items = _management.List() });
             case "getDeletePending":
                 return CommandResult.Success(new { items = _deletePending.List() });
 
             case "cancelDeletePending":
-            {
-                var cancelParams = ParseParams<GetComponentDetailParams>(parameters);
-                var cancelId = cancelParams.ComponentId?.Trim();
-                if (string.IsNullOrWhiteSpace(cancelId))
-                    return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "缺少 componentId");
-                var removed = _deletePending.Cancel(cancelId, null);
-                return CommandResult.Success(new { componentId = cancelId, removed });
-            }
-            case "getConfig":
-            {
-                var cfg = _snapshots.Config;
-                return CommandResult.Success(new
                 {
-                    workspaceRoot = cfg.WorkspaceRoot,
-                    giteaBaseUrl = cfg.GiteaBaseUrl,
-                    giteaOrg = cfg.GiteaOrg,
-                    allowInsecureHttp = cfg.AllowInsecureHttp,
-                    hasToken = !string.IsNullOrWhiteSpace(cfg.GiteaToken),
-                    configPath = AppConfig.DefaultConfigPath,
-                    loadError = cfg.LoadError,
-                });
-            }
+                    var cancelParams = ParseParams<GetComponentDetailParams>(parameters);
+                    var cancelId = cancelParams.ComponentId?.Trim();
+                    if (string.IsNullOrWhiteSpace(cancelId))
+                        return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "缺少 componentId");
+                    var removed = _deletePending.Cancel(cancelId, null);
+                    return CommandResult.Success(new { componentId = cancelId, removed });
+                }
+            case "getConfig":
+                {
+                    var cfg = _snapshots.Config;
+                    return CommandResult.Success(new
+                    {
+                        workspaceRoot = cfg.WorkspaceRoot,
+                        giteaBaseUrl = cfg.GiteaBaseUrl,
+                        giteaOrg = cfg.GiteaOrg,
+                        allowInsecureHttp = cfg.AllowInsecureHttp,
+                        hasToken = !string.IsNullOrWhiteSpace(cfg.GiteaToken),
+                        configPath = AppConfig.DefaultConfigPath,
+                        loadError = cfg.LoadError,
+                    });
+                }
 
             case "saveConfig":
-            {
-                var p = ParseParams<SaveConfigParams>(parameters);
-                var workspace = p.WorkspaceRoot?.Trim();
-                if (string.IsNullOrWhiteSpace(workspace))
-                    return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "请填写本地工作区根目录");
-                string fullWorkspace;
-                try { fullWorkspace = Path.GetFullPath(workspace); }
-                catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-                { return CommandResult.Failure(BridgeErrorCodes.PathInvalid, "工作区路径非法"); }
-                if (!Directory.Exists(fullWorkspace))
-                    return CommandResult.Failure(BridgeErrorCodes.PathInvalid, $"工作区目录不存在：{fullWorkspace}");
-                var root = Path.GetPathRoot(fullWorkspace);
-                if (string.Equals(fullWorkspace.TrimEnd('\\'), root?.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
-                    return CommandResult.Failure(BridgeErrorCodes.PathInvalid, "工作区不能是磁盘根目录");
-
-                var baseUrl = p.GiteaBaseUrl?.Trim();
-                var org = p.GiteaOrg?.Trim();
-                if (string.IsNullOrWhiteSpace(baseUrl) != string.IsNullOrWhiteSpace(org))
-                    return CommandResult.Failure(BridgeErrorCodes.GiteaConfigInvalid, "Gitea 地址与组织必须同时填写或同时留空");
-                if (!string.IsNullOrWhiteSpace(baseUrl))
                 {
-                    if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) || (uri.Scheme != "http" && uri.Scheme != "https"))
-                        return CommandResult.Failure(BridgeErrorCodes.GiteaConfigInvalid, "Gitea 地址必须是 http/https URL");
-                    if (uri.Scheme == "http" && !p.AllowInsecureHttp && (!string.IsNullOrWhiteSpace(p.Token) || _snapshots.Config.GiteaToken is not null))
-                        return CommandResult.Failure(BridgeErrorCodes.GiteaInsecureHttp, "HTTP Gitea 必须显式勾选“允许不安全 HTTP”，否则拒绝发送 Token");
+                    var p = ParseParams<SaveConfigParams>(parameters);
+                    var workspace = p.WorkspaceRoot?.Trim();
+                    if (string.IsNullOrWhiteSpace(workspace))
+                        return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "请填写本地工作区根目录");
+                    string fullWorkspace;
+                    try { fullWorkspace = Path.GetFullPath(workspace); }
+                    catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+                    { return CommandResult.Failure(BridgeErrorCodes.PathInvalid, "工作区路径非法"); }
+                    if (!Directory.Exists(fullWorkspace))
+                        return CommandResult.Failure(BridgeErrorCodes.PathInvalid, $"工作区目录不存在：{fullWorkspace}");
+                    var root = Path.GetPathRoot(fullWorkspace);
+                    if (string.Equals(fullWorkspace.TrimEnd('\\'), root?.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                        return CommandResult.Failure(BridgeErrorCodes.PathInvalid, "工作区不能是磁盘根目录");
+
+                    var baseUrl = p.GiteaBaseUrl?.Trim();
+                    var org = p.GiteaOrg?.Trim();
+                    if (string.IsNullOrWhiteSpace(baseUrl) != string.IsNullOrWhiteSpace(org))
+                        return CommandResult.Failure(BridgeErrorCodes.GiteaConfigInvalid, "Gitea 地址与组织必须同时填写或同时留空");
+                    if (!string.IsNullOrWhiteSpace(baseUrl))
+                    {
+                        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) || (uri.Scheme != "http" && uri.Scheme != "https"))
+                            return CommandResult.Failure(BridgeErrorCodes.GiteaConfigInvalid, "Gitea 地址必须是 http/https URL");
+                        if (uri.Scheme == "http" && !p.AllowInsecureHttp && (!string.IsNullOrWhiteSpace(p.Token) || _snapshots.Config.GiteaToken is not null))
+                            return CommandResult.Failure(BridgeErrorCodes.GiteaInsecureHttp, "HTTP Gitea 必须显式勾选“允许不安全 HTTP”，否则拒绝发送 Token");
+                    }
+
+                    var config = new AppConfig
+                    {
+                        WorkspaceRoot = fullWorkspace,
+                        GiteaBaseUrl = string.IsNullOrWhiteSpace(baseUrl) ? null : baseUrl.TrimEnd('/'),
+                        GiteaOrg = string.IsNullOrWhiteSpace(org) ? null : org,
+                        AllowInsecureHttp = p.AllowInsecureHttp,
+                    };
+                    if (!AppConfig.Save(config, p.Token, p.ClearToken))
+                        return CommandResult.Failure(BridgeErrorCodes.Internal, "配置保存失败（检查 %LOCALAPPDATA% 是否可写）");
+                    HostLog.Info($"配置已保存：workspace={fullWorkspace} gitea={config.GiteaBaseUrl ?? "<unset>"} org={config.GiteaOrg ?? "<unset>"} token={(p.ClearToken ? "<cleared>" : string.IsNullOrWhiteSpace(p.Token) ? "<unchanged>" : "<saved>")}");
+                    return CommandResult.Success(new { saved = true, restartRequired = true, configPath = AppConfig.DefaultConfigPath });
                 }
-
-                var config = new AppConfig
-                {
-                    WorkspaceRoot = fullWorkspace,
-                    GiteaBaseUrl = string.IsNullOrWhiteSpace(baseUrl) ? null : baseUrl.TrimEnd('/'),
-                    GiteaOrg = string.IsNullOrWhiteSpace(org) ? null : org,
-                    AllowInsecureHttp = p.AllowInsecureHttp,
-                };
-                if (!AppConfig.Save(config, p.Token, p.ClearToken))
-                    return CommandResult.Failure(BridgeErrorCodes.Internal, "配置保存失败（检查 %LOCALAPPDATA% 是否可写）");
-                HostLog.Info($"配置已保存：workspace={fullWorkspace} gitea={config.GiteaBaseUrl ?? "<unset>"} org={config.GiteaOrg ?? "<unset>"} token={(p.ClearToken ? "<cleared>" : string.IsNullOrWhiteSpace(p.Token) ? "<unchanged>" : "<saved>")}");
-                return CommandResult.Success(new { saved = true, restartRequired = true, configPath = AppConfig.DefaultConfigPath });
-            }
 
             case "testGitea":
-            {
-                var p = ParseParams<TestGiteaParams>(parameters);
-                var baseUrl = p.GiteaBaseUrl?.Trim() ?? _snapshots.Config.GiteaBaseUrl;
-                var org = p.GiteaOrg?.Trim() ?? _snapshots.Config.GiteaOrg;
-                var token = string.IsNullOrWhiteSpace(p.Token) ? _snapshots.Config.GiteaToken : p.Token.Trim();
-                if (string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(org))
-                    return CommandResult.Failure(BridgeErrorCodes.GiteaConfigInvalid, "请先填写 Gitea 地址与组织");
-                try
                 {
-                    var client = new GiteaClient(baseUrl, org, token);
-                    var repos = await client.GetOrgReposAsync(cancellationToken).ConfigureAwait(false);
-                    return CommandResult.Success(new { reachable = true, repoCount = repos.Count, baseUrl, org });
+                    var p = ParseParams<TestGiteaParams>(parameters);
+                    var baseUrl = p.GiteaBaseUrl?.Trim() ?? _snapshots.Config.GiteaBaseUrl;
+                    var org = p.GiteaOrg?.Trim() ?? _snapshots.Config.GiteaOrg;
+                    var token = string.IsNullOrWhiteSpace(p.Token) ? _snapshots.Config.GiteaToken : p.Token.Trim();
+                    if (string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(org))
+                        return CommandResult.Failure(BridgeErrorCodes.GiteaConfigInvalid, "请先填写 Gitea 地址与组织");
+                    try
+                    {
+                        var client = new GiteaClient(baseUrl, org, token);
+                        var repos = await client.GetOrgReposAsync(cancellationToken).ConfigureAwait(false);
+                        return CommandResult.Success(new { reachable = true, repoCount = repos.Count, baseUrl, org });
+                    }
+                    catch (GiteaApiException ex)
+                    {
+                        var code = ex.StatusCode is 401 or 403 ? BridgeErrorCodes.AuthFailed : BridgeErrorCodes.RemoteNotFound;
+                        return CommandResult.Failure(new BridgeError(code, $"Gitea 连接失败（HTTP {ex.StatusCode}）：{ex.Message}"));
+                    }
+                    catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+                    {
+                        return CommandResult.Failure(new BridgeError(BridgeErrorCodes.Network, $"Gitea 不可达：{ex.GetType().Name}"));
+                    }
                 }
-                catch (GiteaApiException ex)
-                {
-                    var code = ex.StatusCode is 401 or 403 ? BridgeErrorCodes.AuthFailed : BridgeErrorCodes.RemoteNotFound;
-                    return CommandResult.Failure(new BridgeError(code, $"Gitea 连接失败（HTTP {ex.StatusCode}）：{ex.Message}"));
-                }
-                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
-                {
-                    return CommandResult.Failure(new BridgeError(BridgeErrorCodes.Network, $"Gitea 不可达：{ex.GetType().Name}"));
-                }
-            }
 
             case "restartApp":
-            {
-                HostLog.Info("用户请求保存配置后重启应用");
-                var exe = Environment.ProcessPath;
-                if (string.IsNullOrWhiteSpace(exe))
-                    return CommandResult.Failure(BridgeErrorCodes.Internal, "无法定位当前程序路径");
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe) { UseShellExecute = true });
-                System.Windows.Application.Current?.Dispatcher.BeginInvoke(new Action(() => System.Windows.Application.Current.Shutdown()));
-                return CommandResult.Success(new { restarting = true });
-            }
+                {
+                    HostLog.Info("用户请求保存配置后重启应用");
+                    var exe = Environment.ProcessPath;
+                    if (string.IsNullOrWhiteSpace(exe))
+                        return CommandResult.Failure(BridgeErrorCodes.Internal, "无法定位当前程序路径");
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe) { UseShellExecute = true });
+                    System.Windows.Application.Current?.Dispatcher.BeginInvoke(new Action(() => System.Windows.Application.Current.Shutdown()));
+                    return CommandResult.Success(new { restarting = true });
+                }
             case "getHostInfo":
                 return CommandResult.Success(_hostInfo.Get());
 
             case "getComponentDetail":
-            {
-                await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
-                var parsed = ParseParams<GetComponentDetailParams>(parameters);
-                return _componentDetail.Get(parsed);
-            }
+                {
+                    await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
+                    var parsed = ParseParams<GetComponentDetailParams>(parameters);
+                    return _componentDetail.Get(parsed);
+                }
 
             case "getCiStatus":
-            {
-                await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
-                return _ci.Get(ParseParams<GetCiStatusParams>(parameters));
-            }
+                {
+                    await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
+                    return _ci.Get(ParseParams<GetCiStatusParams>(parameters));
+                }
 
             case "runRepoAction":
-            {
-                var parsed = ParseParams<RunRepoActionParams>(parameters);
-                var requestId = Guid.NewGuid().ToString("N");
-                var actor = Environment.UserName;
-
-                // AC-SAFE-15：先保留“用户请求所依据快照”的 HEAD 作为 CAS 基线，再做写前 read-through。
-                var requestIndex = _deliveredIndex ?? _snapshots.Index;
-                var hasRequestHead = TryGetRepoHead(
-                    requestIndex,
-                    parsed.ComponentId,
-                    parsed.RepoType,
-                    out var requestHead,
-                    out _);
-
-                await _snapshots.RefreshAsync(cancellationToken).ConfigureAwait(false);
-
-                if (hasRequestHead)
                 {
-                    var hasRefreshedHead = TryGetRepoHead(
+                    var parsed = ParseParams<RunRepoActionParams>(parameters);
+                    var requestId = Guid.NewGuid().ToString("N");
+                    var actor = Environment.UserName;
+
+                    // AC-SAFE-15：先保留“用户请求所依据快照”的 HEAD 作为 CAS 基线，再做写前 read-through。
+                    var requestIndex = _deliveredIndex ?? _snapshots.Index;
+                    var hasRequestHead = TryGetRepoHead(
+                        requestIndex,
+                        parsed.ComponentId,
+                        parsed.RepoType,
+                        out var requestHead,
+                        out _);
+
+                    await _snapshots.RefreshAsync(cancellationToken).ConfigureAwait(false);
+
+                    if (hasRequestHead)
+                    {
+                        var hasRefreshedHead = TryGetRepoHead(
+                            _snapshots.Index,
+                            parsed.ComponentId,
+                            parsed.RepoType,
+                            out var refreshedHead,
+                            out var refreshedState);
+
+                        // 外部工具在用户点击后改变 HEAD（或仓消失）：零写、审计 1 行、E_CONCURRENT_CHANGE。
+                        if (!hasRefreshedHead
+                            || !string.Equals(requestHead, refreshedHead, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _audit.Record(
+                                parsed.Action,
+                                parsed.ComponentId,
+                                parsed.RepoType,
+                                refreshedState ?? "UNKNOWN",
+                                requestHead,
+                                refreshedHead,
+                                ok: false,
+                                errorCode: BridgeErrorCodes.ConcurrentChange,
+                                durationMs: 0,
+                                actor: actor,
+                                requestId: requestId);
+
+                            return CommandResult.Failure(
+                                BridgeErrorCodes.ConcurrentChange,
+                                "仓库状态在用户操作后发生变化（HEAD 已改变）；请刷新后重试",
+                                new Dictionary<string, object?>
+                                {
+                                    ["action"] = parsed.Action,
+                                    ["componentId"] = parsed.ComponentId,
+                                    ["repoType"] = parsed.RepoType,
+                                    ["snapshotHead"] = requestHead,
+                                    ["currentHead"] = refreshedHead,
+                                    ["requestId"] = requestId
+                                });
+                        }
+                    }
+
+                    // M2：真实单仓操作（异步执行，不走 _ioGate，避免长任务占满 FS/git 并发闸）。
+                    // G-P0-2 / AC-OP-33：动作返回前写审计-lite（成功/失败/异常都写 1 行，不含 token/output）。
+                    var result = await _actions
+                        .RunAsync(
+                            parsed,
+                            _snapshots.Index,
+                            cancellationToken,
+                            execution =>
+                            {
+                                execution.Actor = actor;
+                                execution.RequestId = requestId;
+                                _audit.Record(execution);
+                            })
+                        .ConfigureAwait(false);
+
+                    // M2 P1-2：写操作成功后失效快照缓存/派生缓存，下一次请求按现有 refresh 机制重建（CAS 才能拿到新 HEAD）。
+                    if (result.Ok)
+                    {
+                        InvalidateCaches();
+                        // 成功后重建快照并把它作为下一次动作的“已交付基线”，避免紧接着的下一动作被 CAS 误拒。
+                        await _snapshots.RefreshAsync(cancellationToken).ConfigureAwait(false);
+                        _deliveredIndex = _snapshots.Index;
+                    }
+
+                    return result;
+                }
+
+            case "runBatch":
+                {
+                    // 仅受理入队（不等待执行；执行在 JobEngine 后台 worker，事件走 JOB_UPDATED）。
+                    var parsed = ParseParams<RunBatchParams>(parameters);
+                    return _jobs.RunBatch(parsed);
+                }
+
+            case "getJobs":
+                {
+                    var parsed = ParseParams<GetJobsParams>(parameters);
+                    return _jobs.GetJobs(parsed);
+                }
+
+            case "getJob":
+                {
+                    var parsed = ParseParams<GetJobParams>(parameters);
+                    return _jobs.GetJob(parsed);
+                }
+
+            case "cancelJob":
+                {
+                    var parsed = ParseParams<CancelJobParams>(parameters);
+                    return _jobs.CancelJob(parsed);
+                }
+
+            case "retryFailed":
+                {
+                    var parsed = ParseParams<RetryFailedParams>(parameters);
+                    return _jobs.RetryFailed(parsed);
+                }
+
+            case "getOperationLog":
+                {
+                    // FR-OP-09：operation_log 查询（SQLite；无 token；降级时返回 E_INTERNAL）。
+                    var parsed = ParseParams<GetOperationLogParams>(parameters);
+                    return _audit.GetOperationLog(parsed);
+                }
+
+            case "exportOperationLog":
+                {
+                    // FR-OP-09：导出 CSV/JSON 到 %LOCALAPPDATA%\MbdGitTool\exports\（返回路径给 UI）。
+                    var parsed = ParseParams<ExportOperationLogParams>(parameters);
+                    return await RunIoAsync(
+                            () => _audit.ExportOperationLog(parsed),
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+            case "repairOperationLog":
+                {
+                    // M2b-2b / ADR D-026 P1-4：删除并重建 operation_log 后从 JSONL/回退队列回填
+                    // （清理历史测试污染）；必须 args.confirm=true；自身审计 1 行且不写回退。
+                    var parsed = ParseParams<RepairOperationLogParams>(parameters);
+                    return await RunIoAsync(
+                            () => _audit.RepairOperationLog(parsed),
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+            case "getBackupRefs":
+                {
+                    // FR-OP-11：列出本地 refs/backup/sync/*（componentId + 可选 repoType；缺省 = 四仓全部）。
+                    await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
+                    var parsed = ParseParams<GetBackupRefsParams>(parameters);
+                    return await RunIoAsync(
+                            () => GetBackupRefsAsync(parsed, cancellationToken),
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+            case "restoreBackupRef":
+                {
+                    // FR-OP-11/AC-OP-30：预检 → 当前 HEAD 备份到 refs/backup/restore/<ts>/<TYPE> → reset --hard <ref>。
+                    var parsed = ParseParams<RestoreBackupRefParams>(parameters);
+                    if (parsed.Confirm != true)
+                    {
+                        return CommandResult.Failure(
+                            BridgeErrorCodes.ConfirmRequired,
+                            "restoreBackupRef 会改写本地 HEAD，需 args.confirm=true 二次确认",
+                            new Dictionary<string, object?>
+                            {
+                                ["action"] = "RESTORE_BACKUP",
+                                ["requiresConfirm"] = true
+                            });
+                    }
+
+                    var requestId = Guid.NewGuid().ToString("N");
+                    var actor = Environment.UserName;
+                    await _snapshots.RefreshAsync(cancellationToken).ConfigureAwait(false);
+
+                    var resolveError = TryGetLocalRepoPath(
                         _snapshots.Index,
                         parsed.ComponentId,
                         parsed.RepoType,
-                        out var refreshedHead,
-                        out var refreshedState);
+                        out var localPath,
+                        out var repoRef);
+                    if (resolveError is not null)
+                    {
+                        return resolveError;
+                    }
 
-                    // 外部工具在用户点击后改变 HEAD（或仓消失）：零写、审计 1 行、E_CONCURRENT_CHANGE。
-                    if (!hasRefreshedHead
-                        || !string.Equals(requestHead, refreshedHead, StringComparison.OrdinalIgnoreCase))
+                    var repoType = repoRef.Repo.RepoType;
+
+                    var stopwatch = Stopwatch.StartNew();
+                    var (restored, restoreError) = await _backup
+                        .RestoreAsync(localPath, repoType, parsed.Ref, cancellationToken)
+                        .ConfigureAwait(false);
+                    stopwatch.Stop();
+
+                    if (restoreError is not null || restored is null)
                     {
                         _audit.Record(
-                            parsed.Action,
-                            parsed.ComponentId,
-                            parsed.RepoType,
-                            refreshedState ?? "UNKNOWN",
-                            requestHead,
-                            refreshedHead,
+                            action: "RESTORE_BACKUP",
+                            componentId: parsed.ComponentId,
+                            repoType: repoType,
+                            state: repoRef.Repo.State,
+                            preHead: null,
+                            postHead: null,
                             ok: false,
-                            errorCode: BridgeErrorCodes.ConcurrentChange,
-                            durationMs: 0,
+                            errorCode: restoreError?.Code ?? BridgeErrorCodes.GitFailed,
+                            durationMs: stopwatch.ElapsedMilliseconds,
                             actor: actor,
-                            requestId: requestId);
-
-                        return CommandResult.Failure(
-                            BridgeErrorCodes.ConcurrentChange,
-                            "仓库状态在用户操作后发生变化（HEAD 已改变）；请刷新后重试",
-                            new Dictionary<string, object?>
-                            {
-                                ["action"] = parsed.Action,
-                                ["componentId"] = parsed.ComponentId,
-                                ["repoType"] = parsed.RepoType,
-                                ["snapshotHead"] = requestHead,
-                                ["currentHead"] = refreshedHead,
-                                ["requestId"] = requestId
-                            });
+                            requestId: requestId,
+                            backupRef: parsed.Ref);
+                        return CommandResult.Failure(restoreError ?? new BridgeError(
+                            BridgeErrorCodes.GitFailed,
+                            "restoreBackupRef 失败（可重试）"));
                     }
-                }
 
-                // M2：真实单仓操作（异步执行，不走 _ioGate，避免长任务占满 FS/git 并发闸）。
-                // G-P0-2 / AC-OP-33：动作返回前写审计-lite（成功/失败/异常都写 1 行，不含 token/output）。
-                var result = await _actions
-                    .RunAsync(
-                        parsed,
-                        _snapshots.Index,
-                        cancellationToken,
-                        execution =>
-                        {
-                            execution.Actor = actor;
-                            execution.RequestId = requestId;
-                            _audit.Record(execution);
-                        })
-                    .ConfigureAwait(false);
-
-                // M2 P1-2：写操作成功后失效快照缓存/派生缓存，下一次请求按现有 refresh 机制重建（CAS 才能拿到新 HEAD）。
-                if (result.Ok)
-                {
-                    InvalidateCaches();
-                    // 成功后重建快照并把它作为下一次动作的“已交付基线”，避免紧接着的下一动作被 CAS 误拒。
-                    await _snapshots.RefreshAsync(cancellationToken).ConfigureAwait(false);
-                    _deliveredIndex = _snapshots.Index;
-                }
-
-                return result;
-            }
-
-            case "runBatch":
-            {
-                // 仅受理入队（不等待执行；执行在 JobEngine 后台 worker，事件走 JOB_UPDATED）。
-                var parsed = ParseParams<RunBatchParams>(parameters);
-                return _jobs.RunBatch(parsed);
-            }
-
-            case "getJobs":
-            {
-                var parsed = ParseParams<GetJobsParams>(parameters);
-                return _jobs.GetJobs(parsed);
-            }
-
-            case "getJob":
-            {
-                var parsed = ParseParams<GetJobParams>(parameters);
-                return _jobs.GetJob(parsed);
-            }
-
-            case "cancelJob":
-            {
-                var parsed = ParseParams<CancelJobParams>(parameters);
-                return _jobs.CancelJob(parsed);
-            }
-
-            case "retryFailed":
-            {
-                var parsed = ParseParams<RetryFailedParams>(parameters);
-                return _jobs.RetryFailed(parsed);
-            }
-
-            case "getOperationLog":
-            {
-                // FR-OP-09：operation_log 查询（SQLite；无 token；降级时返回 E_INTERNAL）。
-                var parsed = ParseParams<GetOperationLogParams>(parameters);
-                return _audit.GetOperationLog(parsed);
-            }
-
-            case "exportOperationLog":
-            {
-                // FR-OP-09：导出 CSV/JSON 到 %LOCALAPPDATA%\MbdGitTool\exports\（返回路径给 UI）。
-                var parsed = ParseParams<ExportOperationLogParams>(parameters);
-                return await RunIoAsync(
-                        () => _audit.ExportOperationLog(parsed),
-                        cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
-            case "repairOperationLog":
-            {
-                // M2b-2b / ADR D-026 P1-4：删除并重建 operation_log 后从 JSONL/回退队列回填
-                // （清理历史测试污染）；必须 args.confirm=true；自身审计 1 行且不写回退。
-                var parsed = ParseParams<RepairOperationLogParams>(parameters);
-                return await RunIoAsync(
-                        () => _audit.RepairOperationLog(parsed),
-                        cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
-            case "getBackupRefs":
-            {
-                // FR-OP-11：列出本地 refs/backup/sync/*（componentId + 可选 repoType；缺省 = 四仓全部）。
-                await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
-                var parsed = ParseParams<GetBackupRefsParams>(parameters);
-                return await RunIoAsync(
-                        () => GetBackupRefsAsync(parsed, cancellationToken),
-                        cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
-            case "restoreBackupRef":
-            {
-                // FR-OP-11/AC-OP-30：预检 → 当前 HEAD 备份到 refs/backup/restore/<ts>/<TYPE> → reset --hard <ref>。
-                var parsed = ParseParams<RestoreBackupRefParams>(parameters);
-                if (parsed.Confirm != true)
-                {
-                    return CommandResult.Failure(
-                        BridgeErrorCodes.ConfirmRequired,
-                        "restoreBackupRef 会改写本地 HEAD，需 args.confirm=true 二次确认",
-                        new Dictionary<string, object?>
-                        {
-                            ["action"] = "RESTORE_BACKUP",
-                            ["requiresConfirm"] = true
-                        });
-                }
-
-                var requestId = Guid.NewGuid().ToString("N");
-                var actor = Environment.UserName;
-                await _snapshots.RefreshAsync(cancellationToken).ConfigureAwait(false);
-
-                var resolveError = TryGetLocalRepoPath(
-                    _snapshots.Index,
-                    parsed.ComponentId,
-                    parsed.RepoType,
-                    out var localPath,
-                    out var repoRef);
-                if (resolveError is not null)
-                {
-                    return resolveError;
-                }
-
-                var repoType = repoRef.Repo.RepoType;
-
-                var stopwatch = Stopwatch.StartNew();
-                var (restored, restoreError) = await _backup
-                    .RestoreAsync(localPath, repoType, parsed.Ref, cancellationToken)
-                    .ConfigureAwait(false);
-                stopwatch.Stop();
-
-                if (restoreError is not null || restored is null)
-                {
                     _audit.Record(
                         action: "RESTORE_BACKUP",
                         componentId: parsed.ComponentId,
                         repoType: repoType,
                         state: repoRef.Repo.State,
-                        preHead: null,
-                        postHead: null,
-                        ok: false,
-                        errorCode: restoreError?.Code ?? BridgeErrorCodes.GitFailed,
+                        preHead: restored.PreHead,
+                        postHead: restored.PostHead,
+                        ok: true,
+                        errorCode: null,
                         durationMs: stopwatch.ElapsedMilliseconds,
                         actor: actor,
                         requestId: requestId,
-                        backupRef: parsed.Ref);
-                    return CommandResult.Failure(restoreError ?? new BridgeError(
-                        BridgeErrorCodes.GitFailed,
-                        "restoreBackupRef 失败（可重试）"));
+                        backupRef: restored.Ref);
+
+                    InvalidateCaches();
+                    await _snapshots.RefreshAsync(cancellationToken).ConfigureAwait(false);
+                    _deliveredIndex = _snapshots.Index;
+                    HostLog.Info($"api restoreBackupRef ok ref={restored.Ref} ms={stopwatch.ElapsedMilliseconds}");
+                    return CommandResult.Success(restored);
                 }
-
-                _audit.Record(
-                    action: "RESTORE_BACKUP",
-                    componentId: parsed.ComponentId,
-                    repoType: repoType,
-                    state: repoRef.Repo.State,
-                    preHead: restored.PreHead,
-                    postHead: restored.PostHead,
-                    ok: true,
-                    errorCode: null,
-                    durationMs: stopwatch.ElapsedMilliseconds,
-                    actor: actor,
-                    requestId: requestId,
-                    backupRef: restored.Ref);
-
-                InvalidateCaches();
-                await _snapshots.RefreshAsync(cancellationToken).ConfigureAwait(false);
-                _deliveredIndex = _snapshots.Index;
-                HostLog.Info($"api restoreBackupRef ok ref={restored.Ref} ms={stopwatch.ElapsedMilliseconds}");
-                return CommandResult.Success(restored);
-            }
 
             case "cleanupRetention":
-            {
-                // M2b-2：本地保留清理（.trash 30 天 / 备份 ref 30 天 / 审计 90 天；只删本地，不触远端）。
-                var parsed = ParseParams<CleanupRetentionParams>(parameters);
-                var summary = await _retention.RunAsync(parsed, writeAudit: true, cancellationToken).ConfigureAwait(false);
-                return CommandResult.Success(summary);
-            }
+                {
+                    // M2b-2：本地保留清理（.trash 30 天 / 备份 ref 30 天 / 审计 90 天；只删本地，不触远端）。
+                    var parsed = ParseParams<CleanupRetentionParams>(parameters);
+                    var summary = await _retention.RunAsync(parsed, writeAudit: true, cancellationToken).ConfigureAwait(false);
+                    return CommandResult.Success(summary);
+                }
 
             case "getRemoteRefs":
-            {
-                await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
-                var parsed = ParseParams<GetRemoteRefsParams>(parameters);
-                var resolveError = TryGetLocalRepoPath(
-                    _snapshots.Index,
-                    parsed.ComponentId,
-                    parsed.RepoType,
-                    out var localPath,
-                    out _);
-                if (resolveError is not null)
                 {
-                    return resolveError;
-                }
+                    await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
+                    var parsed = ParseParams<GetRemoteRefsParams>(parameters);
+                    var resolveError = TryGetLocalRepoPath(
+                        _snapshots.Index,
+                        parsed.ComponentId,
+                        parsed.RepoType,
+                        out var localPath,
+                        out _);
+                    if (resolveError is not null)
+                    {
+                        return resolveError;
+                    }
 
-                return await RunIoAsync(
-                        () => _remoteRefs.GetAsync(localPath, cancellationToken),
-                        cancellationToken)
-                    .ConfigureAwait(false);
-            }
+                    return await RunIoAsync(
+                            () => _remoteRefs.GetAsync(localPath, cancellationToken),
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
 
             case "getRepoDetail":
-            {
-                await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
-                var parsed = ParseParams<GetRepoDetailParams>(parameters);
-                return await RunIoAsync(
-                        () => _repoDetail.GetAsync(parsed, cancellationToken),
-                        cancellationToken)
-                    .ConfigureAwait(false);
-            }
+                {
+                    await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
+                    var parsed = ParseParams<GetRepoDetailParams>(parameters);
+                    return await RunIoAsync(
+                            () => _repoDetail.GetAsync(parsed, cancellationToken),
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
 
             case "getCommits":
-            {
-                await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
-                var parsed = ParseParams<GetCommitsParams>(parameters);
-                var resolveError = TryGetLocalRepoPath(
-                    _snapshots.Index,
-                    parsed.ComponentId,
-                    parsed.RepoType,
-                    out var localPath,
-                    out _);
-                if (resolveError is not null)
                 {
-                    return resolveError;
-                }
+                    await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
+                    var parsed = ParseParams<GetCommitsParams>(parameters);
+                    var resolveError = TryGetLocalRepoPath(
+                        _snapshots.Index,
+                        parsed.ComponentId,
+                        parsed.RepoType,
+                        out var localPath,
+                        out _);
+                    if (resolveError is not null)
+                    {
+                        return resolveError;
+                    }
 
-                var skip = parsed.Skip ?? 0;
-                var take = parsed.Take ?? 100;
-                return await RunIoAsync(
-                        () => _commits.GetAsync(localPath, skip, take, cancellationToken),
-                        cancellationToken)
-                    .ConfigureAwait(false);
-            }
+                    var skip = parsed.Skip ?? 0;
+                    var take = parsed.Take ?? 100;
+                    return await RunIoAsync(
+                            () => _commits.GetAsync(localPath, skip, take, cancellationToken),
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
 
             case "getRepoTree":
-            {
-                var workspaceFailure = RequireWorkspace();
-                if (workspaceFailure is not null)
                 {
-                    return workspaceFailure;
-                }
+                    var workspaceFailure = RequireWorkspace();
+                    if (workspaceFailure is not null)
+                    {
+                        return workspaceFailure;
+                    }
 
-                await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
-                var parsed = ParseParams<GetRepoTreeParams>(parameters);
-                return await RunIoAsync(
-                        () => _repoTree!.GetTreeAsync(parsed, cancellationToken),
-                        cancellationToken)
-                    .ConfigureAwait(false);
-            }
+                    await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
+                    var parsed = ParseParams<GetRepoTreeParams>(parameters);
+                    return await RunIoAsync(
+                            () => _repoTree!.GetTreeAsync(parsed, cancellationToken),
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
 
             case "getWorkspaceTree":
-            {
-                var workspaceFailure = RequireWorkspace();
-                if (workspaceFailure is not null)
                 {
-                    return workspaceFailure;
-                }
+                    var workspaceFailure = RequireWorkspace();
+                    if (workspaceFailure is not null)
+                    {
+                        return workspaceFailure;
+                    }
 
-                await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
-                var parsed = ParseParams<GetWorkspaceTreeParams>(parameters);
-                return await RunIoAsync(
-                        () => _workspaceTree!.GetTreeAsync(parsed, cancellationToken),
-                        cancellationToken)
-                    .ConfigureAwait(false);
-            }
+                    await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
+                    var parsed = ParseParams<GetWorkspaceTreeParams>(parameters);
+                    return await RunIoAsync(
+                            () => _workspaceTree!.GetTreeAsync(parsed, cancellationToken),
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
 
             case "openPath":
-            {
-                var workspaceFailure = RequireWorkspace();
-                if (workspaceFailure is not null)
                 {
-                    return workspaceFailure;
-                }
+                    var workspaceFailure = RequireWorkspace();
+                    if (workspaceFailure is not null)
+                    {
+                        return workspaceFailure;
+                    }
 
-                await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
-                var parsed = ParseParams<OpenPathParams>(parameters);
-                return await RunIoAsync(
-                        () => _openPath!.OpenAsync(parsed, cancellationToken),
-                        cancellationToken)
-                    .ConfigureAwait(false);
-            }
+                    await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
+                    var parsed = ParseParams<OpenPathParams>(parameters);
+                    return await RunIoAsync(
+                            () => _openPath!.OpenAsync(parsed, cancellationToken),
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
 
             default:
                 return CommandResult.Failure(
@@ -1157,5 +1205,41 @@ public sealed class HostCommandRouter : IDisposable
             Components = components,
             Counts = new CountsDto(components.Count, repos, missing)
         };
+    }
+
+    private sealed record SnapshotPageParams(string? SnapshotId = null, int Offset = 0, int Limit = 100, bool Refresh = false);
+    private sealed record SnapshotPageDto(string SnapshotId, int Total, int Offset, int? NextOffset, SnapshotDto Snapshot);
+
+    private sealed class SnapshotPageSession(string id, SnapshotDto original, SnapshotDto snapshot)
+    {
+        public string Id { get; } = id;
+        public SnapshotDto Original { get; } = original;
+        public SnapshotDto Snapshot { get; } = snapshot;
+        public int NextOffset { get; set; }
+        public bool Complete { get; set; }
+    }
+
+    private static CommandResult GetSnapshotPage(SnapshotPageSession session, int offset, int limit)
+    {
+        if (session.Complete || offset != session.NextOffset)
+            return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "快照页顺序无效，请重新加载");
+        var total = session.Snapshot.Components.Count;
+        var count = Math.Min(limit, total - offset);
+        while (true)
+        {
+            var next = offset + count;
+            var page = new SnapshotPageDto(session.Id, total, offset, next < total ? next : null,
+                session.Snapshot with { Components = session.Snapshot.Components.Skip(offset).Take(count).ToArray() });
+            // 留出桥接封装与请求 ID 的空间；桥接限制按序列化字符串长度判断。
+            if (JsonSerializer.Serialize(page, JsonOptions).Length <= MaxResponseBytes / 2)
+            {
+                session.NextOffset = next;
+                session.Complete = next == total;
+                return CommandResult.Success(page);
+            }
+            if (count <= 1)
+                return CommandResult.Failure(BridgeErrorCodes.ResponseTooLarge, "单个组件或快照元数据过大，无法分页传输");
+            count /= 2;
+        }
     }
 }

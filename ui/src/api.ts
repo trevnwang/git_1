@@ -530,6 +530,8 @@ export interface HostInfoDto {
 
 export type RequestMethod =
   | 'getSnapshot'
+  | 'getSnapshotPage'
+  | 'completeSnapshotPages'
   | 'refresh'
   | 'getComponentDetail'
   | 'getRepoDetail'
@@ -564,6 +566,8 @@ export type RequestMethod =
 
 export const TIMEOUTS: Record<RequestMethod, number> = {
   getSnapshot: 45_000,
+  getSnapshotPage: 120_000,
+  completeSnapshotPages: 5_000,
   refresh: 120_000,
   getComponentDetail: 45_000,
   getRepoDetail: 10_000,
@@ -1758,6 +1762,39 @@ export interface WorkspaceTreeParams {
   depth?: number
 }
 
+async function getPagedSnapshot(refresh: boolean): Promise<SnapshotDto> {
+  let offset = 0
+  let snapshotId: string | undefined
+  let total: number | undefined
+  let combined: SnapshotDto | undefined
+  for (;;) {
+    const raw = await request<unknown>('getSnapshotPage', { snapshotId, offset, limit: 100, refresh: refresh && offset === 0 })
+    const page = asRecord(raw)
+    if (!page || typeof page['snapshotId'] !== 'string' || !page['snapshotId'] ||
+        !Number.isSafeInteger(page['total']) || !Number.isSafeInteger(page['offset']) ||
+        page['offset'] !== offset || (snapshotId !== undefined && snapshotId !== page['snapshotId']) ||
+        (total !== undefined && total !== page['total'])) {
+      throw new HostError('E_INVALID_RESPONSE', 'Host 返回的分页快照无效')
+    }
+    const pageTotal = page['total'] as number
+    if (pageTotal < 0) throw new HostError('E_INVALID_RESPONSE', 'Host 返回的快照总数无效')
+    const snapshot = normalizeSnapshotRequired(page['snapshot'])
+    const next = page['nextOffset']
+    const end = offset + snapshot.components.length
+    if (end > pageTotal || (next === null ? end !== pageTotal : next !== end || end >= pageTotal || end === offset)) {
+      throw new HostError('E_INVALID_RESPONSE', 'Host 返回的快照分页范围无效')
+    }
+    snapshotId = page['snapshotId']
+    total = pageTotal
+    if (!combined) combined = snapshot
+    else combined.components.push(...snapshot.components)
+    if (next === null) break
+    offset = end
+  }
+  await request('completeSnapshotPages', { snapshotId })
+  return combined!
+}
+
 /** getRemoteRefs 参数（M2 P0-7）：按组件 + 仓类型定位本地仓。 */
 export interface RemoteRefsParams {
   componentId: string
@@ -1766,11 +1803,22 @@ export interface RemoteRefsParams {
 
 export const api = {
   async getSnapshot(): Promise<SnapshotDto> {
-    return normalizeSnapshotRequired(await request<unknown>('getSnapshot'))
+    try {
+      return await getPagedSnapshot(false)
+    } catch (error) {
+      if (error instanceof HostError && error.code === 'E_UNKNOWN_METHOD' && error.method === 'getSnapshotPage')
+        return normalizeSnapshotRequired(await request<unknown>('getSnapshot'))
+      throw error
+    }
   },
   async refresh(): Promise<SnapshotDto | null> {
-    // refresh 可能只回 ack（无快照载荷），此时返回 null，由调用方再取 getSnapshot。
-    return normalizeSnapshot(await request<unknown>('refresh'))
+    try {
+      return await getPagedSnapshot(true)
+    } catch (error) {
+      if (error instanceof HostError && error.code === 'E_UNKNOWN_METHOD' && error.method === 'getSnapshotPage')
+        return normalizeSnapshot(await request<unknown>('refresh'))
+      throw error
+    }
   },
   async getRepoTree(params: RepoTreeParams): Promise<RepoTreeDto> {
     return normalizeRepoTree(
