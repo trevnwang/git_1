@@ -101,7 +101,7 @@ function onContextMenu(event: MouseEvent): void {
         v-for="repo in component.repos"
         :key="repo.repoType"
         class="repo-chip"
-        :class="`tone-${repo.tone}`"
+        :class="`chip-tone-${repo.tone}`"
         data-testid="card-repo-chip"
         :data-repo-type="repo.repoType"
         :title="`${REPO_LABEL[repo.repoType]}：${repo.state}（${repo.branch}，${repo.dirtyCount + repo.untrackedCount} 变更）`"
@@ -144,14 +144,14 @@ function onContextMenu(event: MouseEvent): void {
   overflow: hidden;
   transition: background 120ms var(--ease), border-color 120ms var(--ease);
 }
-.tone-success { --card-tint: var(--tint-success); }
-.tone-warning { --card-tint: var(--tint-warning); }
-.tone-info { --card-tint: var(--tint-info); }
-.tone-purple { --card-tint: var(--tint-purple); }
-.tone-cyan { --card-tint: var(--tint-cyan); }
-.tone-neutral { --card-tint: var(--tint-neutral); }
-.tone-danger { --card-tint: var(--tint-danger); }
-.tone-hatched { --card-tint: var(--tint-hatched); }
+/* card tint 按全局 tone 变量 fallback */
+.tone-success  { --card-tint: var(--tint-success); }
+.tone-warning  { --card-tint: var(--tint-warning); }
+.tone-info     { --card-tint: var(--tint-info); }
+.tone-purple   { --card-tint: var(--tint-purple); }
+.tone-cyan     { --card-tint: var(--tint-cyan); }
+.tone-danger   { --card-tint: var(--tint-danger); }
+.tone-hatched  { --card-tint: var(--tint-hatched); }
 .component-card:hover { background: var(--surface-2); border-color: var(--rail); }
 .component-card.selected {
   background: color-mix(in srgb, var(--st-info-bg) 38%, var(--surface));
@@ -166,16 +166,12 @@ function onContextMenu(event: MouseEvent): void {
   top: 0;
   bottom: 0;
   width: 4px;
-  background: var(--rail);
+  background: var(--tone-fg, var(--rail));
   border-radius: var(--r-card) 0 0 var(--r-card);
 }
-.tone-success .card-rail { background: var(--st-success-fg); }
-.tone-warning .card-rail { background: var(--st-warning-fg); }
-.tone-info .card-rail { background: var(--st-info-fg); }
-.tone-purple .card-rail { background: var(--st-purple-fg); }
-.tone-cyan .card-rail { background: var(--st-cyan-fg); }
+/* neutral / hatched 用 tone 工具类中声明的 fg 替代（bd / unknown-fg）；
+   .tone-neutral 已在全局设置 --tone-fg: var(--st-neutral-fg)，此处用它 fallback bd */
 .tone-neutral .card-rail { background: var(--st-neutral-bd); }
-.tone-danger .card-rail { background: var(--st-danger-fg); }
 .tone-hatched .card-rail { background: var(--st-unknown-fg); }
 .selected .card-rail { width: 5px; }
 .row { display: flex; align-items: center; gap: 6px; min-width: 0; }
@@ -199,17 +195,8 @@ function onContextMenu(event: MouseEvent): void {
   flex: 0 0 auto;
 }
 .repo-chip .chip-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.repo-chip.tone-success { color: var(--st-success-fg); background: var(--st-success-bg); border-color: var(--st-success-bd); }
-.repo-chip.tone-warning { color: var(--st-warning-fg); background: var(--st-warning-bg); border-color: var(--st-warning-bd); }
-.repo-chip.tone-info { color: var(--st-info-fg); background: var(--st-info-bg); border-color: var(--st-info-bd); }
-.repo-chip.tone-purple { color: var(--st-purple-fg); background: var(--st-purple-bg); border-color: var(--st-purple-bd); }
-.repo-chip.tone-cyan { color: var(--st-cyan-fg); background: var(--st-cyan-bg); border-color: var(--st-cyan-bd); }
-.repo-chip.tone-danger { color: var(--st-danger-fg); background: var(--st-danger-bg); border-color: var(--st-danger-bd); }
-.repo-chip.tone-neutral { color: var(--st-neutral-fg); background: var(--st-neutral-bg); border-style: dashed; border-color: var(--st-neutral-bd); }
-.repo-chip.tone-hatched {
-  color: var(--st-unknown-fg);
-  background: repeating-linear-gradient(135deg, var(--surface-2) 0 5px, var(--border) 5px 10px);
-}
+/* neutral chip dash 覆盖 */
+.repo-chip.chip-tone-neutral { border-style: dashed; }
 .branch { font-size: 11px; color: var(--text-2); max-width: 90px; }
 .mixed { font-size: 10px; color: var(--st-cyan-fg); white-space: nowrap; }
 .card-tag { font-size: 10px; color: var(--text-2); max-width: 90px; }

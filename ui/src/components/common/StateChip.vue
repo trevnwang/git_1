@@ -14,7 +14,7 @@ const tone = computed(() => meta.value.tone)
 <template>
   <span
     class="state-chip"
-    :class="[`tone-${tone}`, { compact }]"
+    :class="[`tone-${tone} chip-tone-${tone}`, { compact }]"
     :title="stateLabel(state)"
     :aria-label="stateLabel(state)"
     role="img"
@@ -39,6 +39,7 @@ const tone = computed(() => meta.value.tone)
   line-height: 1;
   white-space: nowrap;
   overflow: hidden;
+  /* 复用全局 chip-tone-* 色系 */
 }
 .state-chip.compact {
   width: var(--chip-h);
@@ -47,21 +48,6 @@ const tone = computed(() => meta.value.tone)
 }
 .ico { font-size: 10px; line-height: 1; }
 .txt { overflow: hidden; text-overflow: ellipsis; }
-.tone-success { color: var(--st-success-fg); background: var(--st-success-bg); border-color: var(--st-success-bd); }
-.tone-warning { color: var(--st-warning-fg); background: var(--st-warning-bg); border-color: var(--st-warning-bd); }
-.tone-info { color: var(--st-info-fg); background: var(--st-info-bg); border-color: var(--st-info-bd); }
-.tone-purple { color: var(--st-purple-fg); background: var(--st-purple-bg); border-color: var(--st-purple-bd); }
-.tone-cyan { color: var(--st-cyan-fg); background: var(--st-cyan-bg); border-color: var(--st-cyan-bd); }
-.tone-neutral {
-  color: var(--st-neutral-fg);
-  background: var(--st-neutral-bg);
-  border-style: dashed;
-  border-color: var(--st-neutral-bd);
-}
-.tone-danger { color: var(--st-danger-fg); background: var(--st-danger-bg); border-color: var(--st-danger-bd); }
-.tone-hatched {
-  color: var(--st-unknown-fg);
-  background: repeating-linear-gradient(135deg, var(--surface-2) 0 6px, var(--border) 6px 12px);
-  border-color: var(--st-neutral-bd);
-}
+/* neutral / hatched 的 border-style 覆盖 */
+.state-chip.tone-neutral { border-style: dashed; }
 </style>

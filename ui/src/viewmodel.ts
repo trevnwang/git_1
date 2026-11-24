@@ -552,10 +552,12 @@ function reasonHint(
 export function mapHostActions(
   actions: RepoActionAvailabilityDto[] | null | undefined,
 ): Record<RepoAction, HostActionAvailability> {
-  const list = actions ?? []
+  const byAction = new Map(
+    (actions ?? []).map((item) => [(item.action ?? '').toUpperCase(), item] as const),
+  )
   const result = {} as Record<RepoAction, HostActionAvailability>
   for (const action of REPO_ACTIONS) {
-    const dto = list.find((item) => (item.action ?? '').toUpperCase() === action)
+    const dto = byAction.get(action)
     result[action] = {
       action,
       enabled: Boolean(dto?.enabled),
