@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using Microsoft.Web.WebView2.Core;
@@ -15,6 +16,9 @@ public partial class MainWindow : Window
     private WebViewBridge? _bridge;
     private HostCommandRouter? _router;
     private SnapshotService? _snapshots;
+    private readonly CancellationTokenSource _warmupLifetime = new();
+    private Task _warmupTask = Task.CompletedTask;
+    private int _restartPending;
 
     public MainWindow()
     {
@@ -56,7 +60,8 @@ public partial class MainWindow : Window
             _router = new HostCommandRouter(
                 config,
                 _snapshots,
-                webView2Version: env.BrowserVersionString);
+                webView2Version: env.BrowserVersionString,
+                restart: RestartAsync);
 
             var uiRoot = Path.Combine(AppContext.BaseDirectory, "ui");
             if (!Directory.Exists(uiRoot) || !File.Exists(Path.Combine(uiRoot, "index.html")))
@@ -102,7 +107,7 @@ public partial class MainWindow : Window
             HostLog.Info($"navigate: https://{VirtualHost}/index.html (uiRoot={uiRoot})");
 
             // UI 首次 getSnapshot 之前预热一次，避免首屏等待 git 扫描（失败不影响 UI，桥会回 error）。
-            _ = WarmupSnapshotAsync();
+            _warmupTask = WarmupSnapshotAsync();
         }
         catch (Exception ex)
         {
@@ -123,11 +128,48 @@ public partial class MainWindow : Window
 
         try
         {
-            await _snapshots.RefreshAsync();
+            await _snapshots.RefreshAsync(_warmupLifetime.Token);
+        }
+        catch (OperationCanceledException) when (_warmupLifetime.IsCancellationRequested)
+        {
         }
         catch (Exception ex)
         {
             HostLog.Warn($"快照预热失败：{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private async Task<bool> RestartAsync(CancellationToken cancellationToken)
+    {
+        var router = _router;
+        if (router is null || Interlocked.CompareExchange(ref _restartPending, 1, 0) != 0)
+            return false;
+        return await RestartCoordinator.StartAsync(
+            token => RestartCoordinator.PrepareForShutdownAsync(
+                _warmupLifetime.Cancel, _warmupTask, router.PrepareForRestartAsync,
+                GitProcessRegistry.StopAndWaitForExitAsync, token),
+            router.ResumeAfterRestartFailure,
+            ScheduleShutdown,
+            () => Interlocked.Exchange(ref _restartPending, 0),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private bool ScheduleShutdown(Task<bool> authorization)
+    {
+        if (Application.Current is null || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+            return false;
+        try
+        {
+            _ = Dispatcher.BeginInvoke(new Action(async () =>
+            {
+                if (await authorization && !Dispatcher.HasShutdownStarted)
+                    Application.Current?.Shutdown();
+            }));
+            return true;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
         }
     }
 
@@ -139,6 +181,7 @@ public partial class MainWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        _warmupLifetime.Cancel();
         _bridge?.Dispose();
         _router?.Dispose();
         _snapshots?.Dispose();

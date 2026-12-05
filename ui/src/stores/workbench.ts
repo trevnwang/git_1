@@ -10,9 +10,12 @@ import {
   HostError,
   isMethodUnavailable,
   onJobUpdated,
+  onLocalFreshnessStale,
+  onNotificationsChanged,
+  request,
   toErrorMessage,
 } from '../api'
-import type { BatchArgs, CommitDto, HostInfoDto, JobDto, RepoActionArgs, RepoTreeDto, SnapshotDto, WorkspaceTreeDto } from '../api'
+import type { BackupReviewDto, BatchArgs, CommitDto, HostInfoDto, JobDto, PullReviewDecision, PullReviewItemDto, PullStrategy, RepoActionArgs, RepoTreeDto, SnapshotDto, WorkspaceTreeDto } from '../api'
 import * as mock from '../mocks/workbenchMock'
 import { REPO_ACTIONS } from '../types/workbench'
 import {
@@ -45,6 +48,7 @@ import {
   shortSha,
   sortComponents,
   sortTreeNodes,
+  stateTone,
 } from '../viewmodel'
 import type {
   ActionAvailability,
@@ -156,6 +160,12 @@ interface WorkbenchState {
   folderSelected: WorkspaceNodeVm | null
   action: { pending: RepoAction | null; lastOp: OperationVm }
   notifications: NotificationVm[]
+  notificationsSource: 'host' | 'mock'
+  notificationsStatus: 'idle' | 'loading' | 'ready' | 'error'
+  notificationsError: string
+  notificationsTotal: number
+  notificationsUnread: number
+  notificationsOffset: number
   ciQueue: number
   taskCount: number
   // ── M2b 任务中心 ──
@@ -166,6 +176,30 @@ interface WorkbenchState {
   jobsError: string
   jobsLoading: boolean
   jobsAt: number
+  jobsOffset: number
+  jobsTotal: number
+  jobsNextOffset: number | null
+  jobsActiveTotal: number
+  jobsHistoryTotal: number
+  backupReviews: {
+    items: BackupReviewDto[]
+    total: number
+    offset: number
+    nextOffset: number | null
+    status: 'idle' | 'loading' | 'ready' | 'error'
+    error: string
+    confirmingId: string | null
+  }
+  pullReview: {
+    status: 'idle' | 'preparing' | 'ready' | 'submitting' | 'canceling' | 'error'
+    reviewId: string | null
+    completed: number
+    targetTotal: number
+    items: PullReviewItemDto[]
+    choices: Record<string, PullStrategy>
+    error: string
+    submissionUnknown: boolean
+  }
   /** 任务中心当前高亮作业（提交后自动定位）。 */
   currentJobId: string
   tasksSegment: TasksSegment
@@ -217,7 +251,7 @@ interface WorkbenchState {
     at: number
   }
   backupRestore: { pending: string | null; error: string }
-  /** M2b-2 离线判定（source=local 且远程错误/离线标记时 offline=true；不伪造在线）。 */
+  /** 远程错误或离线标记可出现在本地或带远程缓存的快照中。 */
   remoteOffline: OfflineStateVm
   online: boolean
   ignoreIgnored: boolean
@@ -296,9 +330,15 @@ function readStoredView(): ViewMode {
 
 let toastSeq = 0
 let notifySeq = 0
+let notificationLoadSequence = 0
+let notificationsUnsubscribe: (() => void) | undefined
+let localStaleUnsubscribe: (() => void) | undefined
+// Host generates strictly increasing, fixed-width UTC snapshot timestamps.
+let latestLocalStaleAt = ''
 let epoch = 0
 let snapshotRetryIndex = 0
 let snapshotRetryTimer: ReturnType<typeof setTimeout> | undefined
+let hostConfigLoadSequence = 0
 /** CHKOUT refs 加载序号：关闭/重开对话框后丢弃过期响应（避免旧仓 refs 串台）。 */
 let checkoutRefsSeq = 0
 /** Host actions 加载序号：组件切换后丢弃过期响应（避免旧组件矩阵串台）。 */
@@ -309,6 +349,8 @@ let backupRefsSeq = 0
 let jobsClockTimer: ReturnType<typeof setInterval> | undefined
 /** Job 事件订阅取消函数（真实 Host 推送）。 */
 let jobsUnsubscribe: (() => void) | undefined
+let jobsRequestSequence = 0
+let jobsEventSequence = 0
 /** 作业终态后的快照回写（≤2s，合并多次终态事件）。 */
 let jobSnapshotTimer: ReturnType<typeof setTimeout> | undefined
 /**
@@ -374,35 +416,13 @@ const state = reactive<WorkbenchState>({
       at: new Date().toISOString(),
     },
   },
-  notifications: [
-    {
-      id: 1,
-      type: '状态变化',
-      level: 'warn',
-      title: 'CF123A_ShortName 落后远程 2 个提交',
-      detail: '3 个仓 BEHIND，建议执行同步（Mock）',
-      at: new Date(Date.now() - 120_000).toISOString(),
-      read: false,
-    },
-    {
-      id: 2,
-      type: 'Token 过期',
-      level: 'err',
-      title: 'Gitea PAT 将在 3 天后过期',
-      detail: '请到 设置 → 认证 更新 Token（Mock）',
-      at: new Date(Date.now() - 3_600_000).toISOString(),
-      read: false,
-    },
-    {
-      id: 3,
-      type: '远程同步',
-      level: 'info',
-      title: '组织 MBD_Org 元数据同步完成',
-      detail: '覆盖率 98.7%，部分仓失败可重试（Mock）',
-      at: new Date(Date.now() - 10_800_000).toISOString(),
-      read: true,
-    },
-  ],
+  notifications: [],
+  notificationsSource: 'host',
+  notificationsStatus: 'idle',
+  notificationsError: '',
+  notificationsTotal: 0,
+  notificationsUnread: 0,
+  notificationsOffset: 0,
   ciQueue: 0,
   taskCount: 0,
   jobs: [],
@@ -411,6 +431,13 @@ const state = reactive<WorkbenchState>({
   jobsError: '',
   jobsLoading: false,
   jobsAt: 0,
+  jobsOffset: 0,
+  jobsTotal: 0,
+  jobsNextOffset: null,
+  jobsActiveTotal: 0,
+  jobsHistoryTotal: 0,
+  backupReviews: { items: [], total: 0, offset: 0, nextOffset: null, status: 'idle', error: '', confirmingId: null },
+  pullReview: { status: 'idle', reviewId: null, completed: 0, targetTotal: 0, items: [], choices: {}, error: '', submissionUnknown: false },
   currentJobId: '',
   tasksSegment: 'active',
   tasksUnreadActive: 0,
@@ -540,7 +567,7 @@ function baseAvailability(): Record<RepoAction, ActionAvailability> {
 
 /**
  * M2b-2 离线降级（轻量）：快照 source=local 且存在远程错误/离线标记时，
- * FETCH 为网络操作，必须禁用并在 tooltip 说明“离线/远程不可达”；其余五键仍由 Host 矩阵单源决定。
+ * FETCH 和 PULL 依赖远端，离线时禁用并说明原因；其余按 Host 矩阵决定。
  * 不伪造在线：离线判定来自快照/远程错误标记，不是本地假设。
  */
 function availability(): Record<RepoAction, ActionAvailability> {
@@ -557,18 +584,22 @@ function availability(): Record<RepoAction, ActionAvailability> {
     }
   }
   if (!repo || state.action.pending || !state.remoteOffline.offline) return result
-  result.FETCH = {
-    enabled: false,
-    reason: `离线/远程不可达${state.remoteOffline.reason ? `：${state.remoteOffline.reason}` : ''}`,
-    confirm: result.FETCH.confirm,
-    code: 'E_OFFLINE',
-    alt: '恢复网络 / Gitea 连接后点击刷新；离线期间不能执行 FETCH',
+  for (const action of ['FETCH', 'PULL'] as const) {
+    result[action] = {
+      enabled: false,
+      reason: `离线/远程不可达${state.remoteOffline.reason ? `：${state.remoteOffline.reason}` : ''}`,
+      confirm: result[action].confirm,
+      code: 'E_OFFLINE',
+      alt: `恢复网络 / Gitea 连接后点击刷新；离线期间不能执行 ${action}`,
+    }
   }
   return result
 }
 
 function unread(): number {
-  return state.notifications.filter((item) => !item.read).length
+  return hasHostBridge()
+    ? state.notificationsUnread
+    : state.notifications.filter((item) => !item.read).length
 }
 
 /**
@@ -660,6 +691,7 @@ function dismissToast(id: number): void {
 }
 
 function pushNotification(title: string, detail: string, level: NotificationVm['level'] = 'warn'): void {
+  if (hasHostBridge()) return
   state.notifications.unshift({
     id: ++notifySeq,
     type: level === 'err' ? '操作失败' : '状态变化',
@@ -669,18 +701,89 @@ function pushNotification(title: string, detail: string, level: NotificationVm['
     at: new Date().toISOString(),
     read: false,
   })
+  state.notificationsTotal = state.notifications.length
 }
 
-function markAllRead(): void {
-  state.notifications.forEach((item) => {
-    item.read = true
-  })
+const NOTIFICATIONS_PAGE_SIZE = 100
+
+async function loadNotifications(offset = state.notificationsOffset): Promise<void> {
+  if (!hasHostBridge()) {
+    state.notificationsSource = 'mock'
+    state.notificationsStatus = 'ready'
+    state.notificationsTotal = state.notifications.length
+    return
+  }
+  const sequence = ++notificationLoadSequence
+  state.notificationsSource = 'host'
+  state.notificationsStatus = 'loading'
+  state.notificationsError = ''
+  try {
+    const page = await api.getNotifications(NOTIFICATIONS_PAGE_SIZE, offset)
+    if (sequence !== notificationLoadSequence) return
+    state.notifications = page.items
+    state.notificationsTotal = page.total
+    state.notificationsUnread = page.unread
+    state.notificationsOffset = offset
+    state.notificationsStatus = 'ready'
+  } catch (error) {
+    if (sequence !== notificationLoadSequence) return
+    state.notificationsError = toErrorMessage(error)
+    state.notificationsStatus = 'error'
+  }
+}
+
+async function markNotificationRead(id: number): Promise<void> {
+  if (!hasHostBridge()) {
+    const item = state.notifications.find((entry) => entry.id === id)
+    if (item) item.read = true
+    return
+  }
+  try {
+    await api.markNotificationRead(id)
+    await loadNotifications()
+  } catch (error) {
+    state.notificationsError = toErrorMessage(error)
+    state.notificationsStatus = 'error'
+  }
+}
+
+async function markAllRead(): Promise<void> {
+  if (!hasHostBridge()) {
+    state.notifications.forEach((item) => { item.read = true })
+    return
+  }
+  try {
+    await api.markNotificationRead()
+    await loadNotifications()
+  } catch (error) {
+    state.notificationsError = toErrorMessage(error)
+    state.notificationsStatus = 'error'
+  }
+}
+
+async function clearNotifications(): Promise<void> {
+  if (!hasHostBridge()) {
+    state.notifications = []
+    state.notificationsTotal = 0
+    return
+  }
+  try {
+    await api.clearNotifications()
+    await loadNotifications(0)
+  } catch (error) {
+    state.notificationsError = toErrorMessage(error)
+    state.notificationsStatus = 'error'
+  }
 }
 
 function openDrawer(kind: DrawerKind): void {
   state.overlays.drawer = kind
   // 任务中心：打开即拉取一次列表；随后由 JOB_UPDATED 事件 + 轮询兜底保持最新。
-  if (kind === 'tasks') void ensureJobsLoaded(true)
+  if (kind === 'tasks') {
+    void ensureJobsLoaded(true)
+    void loadBackupReviews()
+  }
+  if (kind === 'notifications') void loadNotifications(0)
 }
 
 function closeDrawer(): void {
@@ -693,7 +796,7 @@ function openModal(kind: ModalKind): void {
   // 「日志与诊断」内嵌操作审计：打开时按当前过滤条件重新拉取（Host 未实现时显示不可用态，不伪造数据）。
   if (kind === 'logs') void refreshOperationLog(true)
   if (kind === 'components') { void loadComponentManagement(); void loadDeletePending() }
-  if (kind === 'settings' || kind === 'onboarding') void loadHostConfig()
+  if (kind === 'settings' || (kind === 'onboarding' && state.hostConfig.status !== 'ready')) void loadHostConfig()
 }
 
 function closeModal(): void {
@@ -807,10 +910,13 @@ async function loadComponentDetail(componentId: string): Promise<void> {
   try {
     const dto = await api.getComponentDetail({ componentId })
     if (state.overlays.componentDrawer !== componentId) return
+    const component = mapComponent(dto)
+    const snapshotComponent = state.components.find((item) => item.id === componentId)
+    if (snapshotComponent) copyComponentStatus(component, snapshotComponent)
     state.componentDetail = {
       componentId,
       status: 'ready',
-      component: mapComponent(dto),
+      component,
       source: 'host',
       error: '',
     }
@@ -905,19 +1011,28 @@ function toggleTheme(): void {
 
 // ───────────────────────────── 快照 / 初始化 ─────────────────────────────
 
+let snapshotReadTail: Promise<void> = Promise.resolve()
+let snapshotPollPending = false
+
+function serializeSnapshotRead<T>(read: () => Promise<T>): Promise<T> {
+  const operation = snapshotReadTail.then(read)
+  snapshotReadTail = operation.then(() => undefined, () => undefined)
+  return operation
+}
+
 /** 离线判定用的错误码前缀/flag 关键词（Host 远程阶段失败时写入；不匹配路径/仓库名）。 */
 const REMOTE_OFFLINE_ERROR = /^E_(OFFLINE|NETWORK|REMOTE|GITEA)/i
 const REMOTE_OFFLINE_FLAG = /offline|remote_unreach|remote_fail|remote_error|remote_gone|remote_stale/i
 
 /**
  * M2b-2 离线判定（轻量）：
- * - 只有 `source=local`（远程阶段不可用/未就绪）才进入候选；
- * - 远程错误/离线标记来源：Host 显式 `offline/remoteError`、snapshot.error、远程数据过期（remoteStale）、
+ * - 本地和远程缓存快照均检查远程错误；
+ * - 远程错误/离线标记来源：Host 显式 `offline/remoteError`、snapshot.error、
  *   逐仓 E_OFFLINE/E_NETWORK/E_REMOTE* 或 remote_* flag；
- * - 命中即在顶部显示「离线/远程不可达」并禁用 FETCH；不命中时绝不显示为在线/离线任何一方之外的状态。
+ * - 命中即在顶部显示「离线/远程不可达」；不命中时不推断离线状态。
  */
 function detectRemoteOffline(snapshot: SnapshotDto): OfflineStateVm {
-  if (snapshot.source !== 'local') return { offline: false, reason: '' }
+  if (snapshot.source !== 'local' && snapshot.source !== 'local+gitea') return { offline: false, reason: '' }
   const markers: string[] = []
   if (snapshot.offline === true) markers.push('Host 标记远程离线')
   if (snapshot.remoteError) markers.push(snapshot.remoteError)
@@ -940,8 +1055,57 @@ function detectRemoteOffline(snapshot: SnapshotDto): OfflineStateVm {
   return { offline: markers.length > 0, reason: markers[0] ?? '' }
 }
 
+function copyRepoStatus(target: RepoVm, source: RepoVm): void {
+  target.state = source.state
+  target.tone = source.tone
+  target.isStale = source.isStale
+}
+
+function copyComponentStatus(target: ComponentVm, source: ComponentVm): void {
+  target.state = source.state
+  target.tone = source.tone
+  target.severityRank = source.severityRank
+  for (const repo of target.repos) {
+    const snapshotRepo = repoOf(source, repo.repoType)
+    if (snapshotRepo) copyRepoStatus(repo, snapshotRepo)
+  }
+}
+
+function markLocalStatesUnverified(): void {
+  // The event has no per-repository detail; retain adverse states but never show an unverified green state.
+  for (const component of state.components) {
+    const localRepos = component.repos.filter((repo) => repo.isLocal)
+    for (const repo of localRepos) {
+      repo.isStale = true
+      if (repo.tone === 'success') {
+        repo.state = 'UNKNOWN'
+        repo.tone = stateTone(repo.state)
+      }
+    }
+    if (localRepos.length > 0 && component.tone === 'success') {
+      component.state = 'UNKNOWN'
+      component.tone = stateTone(component.state)
+      component.severityRank = Math.min(component.severityRank, 2)
+    }
+  }
+}
+
+function synchronizeDisplayedDetails(): void {
+  const detailRepo = state.detail?.repo
+  if (detailRepo) {
+    const snapshotRepo = repoOf(selectedComponent(), detailRepo.repoType)
+    if (snapshotRepo) copyRepoStatus(detailRepo, snapshotRepo)
+  }
+  const drawerComponent = state.componentDetail.component
+  if (drawerComponent) {
+    const snapshotComponent = state.components.find((component) => component.id === drawerComponent.id)
+    if (snapshotComponent) copyComponentStatus(drawerComponent, snapshotComponent)
+  }
+}
+
 /** 仅应用快照数据（不动选中/不触发 loadActive）；供动作后定向刷新复用。 */
 function applySnapshotHeader(snapshot: SnapshotDto, options: { mockFallback: boolean; reason?: string }): void {
+  const recoveringFromMock = state.mockFallback && !options.mockFallback
   state.hostLinked = !options.mockFallback && hasHostBridge()
   state.mockFallback = options.mockFallback
   state.source = snapshot.source
@@ -966,22 +1130,31 @@ function applySnapshotHeader(snapshot: SnapshotDto, options: { mockFallback: boo
   }
   state.freshness = {
     localAt: snapshot.freshness?.localScanAt ?? snapshot.generatedAt,
-    remoteAt: snapshot.freshness?.remoteFetchAt ?? snapshot.generatedAt,
+    remoteAt: snapshot.freshness?.remoteFetchAt ?? null,
     localStale: Boolean(snapshot.freshness?.localStale),
     remoteStale: Boolean(snapshot.freshness?.remoteStale),
   }
+  if (snapshot.source !== 'mock' && latestLocalStaleAt > snapshot.generatedAt) {
+    state.freshness.localStale = true
+    markLocalStatesUnverified()
+  }
+  synchronizeDisplayedDetails()
   state.capabilities = {
     repoActions: snapshot.capabilities?.repoActions ?? null,
   }
   state.remoteOffline = detectRemoteOffline(snapshot)
+  if (state.remoteOffline.offline) state.freshness.remoteStale = true
   state.online = !state.remoteOffline.offline
   state.snapshotEmpty = components.length === 0
-  state.hostFailed = false
-  snapshotRetryIndex = 0
-  if (snapshotRetryTimer !== undefined) {
-    clearTimeout(snapshotRetryTimer)
-    snapshotRetryTimer = undefined
+  if (!options.reason) {
+    state.hostFailed = false
+    snapshotRetryIndex = 0
+    if (snapshotRetryTimer !== undefined) {
+      clearTimeout(snapshotRetryTimer)
+      snapshotRetryTimer = undefined
+    }
   }
+  if (recoveringFromMock && state.booted && hasHostBridge()) void initJobs(true)
 }
 
 function applySnapshot(snapshot: SnapshotDto, options: { mockFallback: boolean; reason?: string }): void {
@@ -996,6 +1169,63 @@ function applySnapshot(snapshot: SnapshotDto, options: { mockFallback: boolean; 
     const component = selectedComponent()
     if (!repoOf(component, state.focusedRepoType)) state.focusedRepoType = pickDefaultRepo(component)
     void loadActive()
+  }
+}
+
+async function reloadPublishedTree(type: RepoType, selectedId: string): Promise<void> {
+  const selectedEpoch = epoch
+  const expanded = [...state.trees[type].expanded].sort((a, b) => a.length - b.length)
+  await loadTree(type, true)
+  if (selectedEpoch !== epoch || state.selectedComponentId !== selectedId) return
+  for (const path of expanded) {
+    if (selectedEpoch !== epoch || state.selectedComponentId !== selectedId) return
+    if (!state.trees[type].expanded.has(path)) await toggleTreePath(type, path)
+  }
+}
+
+function applyPublishedSnapshot(snapshot: SnapshotDto): void {
+  const selectedId = state.selectedComponentId
+  const previous = JSON.stringify(state.components.find((component) => component.id === selectedId))
+  applySnapshotHeader(snapshot, { mockFallback: snapshot.source === 'mock' })
+  const component = state.components.find((item) => item.id === selectedId)
+  if (!component) {
+    const next = state.components[0]?.id
+    if (next) void selectComponent(next)
+    else if (selectedId) epoch += 1
+    return
+  }
+  if (!repoOf(component, state.focusedRepoType)) state.focusedRepoType = pickDefaultRepo(component)
+  if (previous !== JSON.stringify(component)) {
+    void loadHostActions(selectedId, true)
+    void loadDetail()
+    for (const type of REPO_TYPES) void reloadPublishedTree(type, selectedId)
+  }
+}
+
+async function pollPublishedSnapshot(): Promise<void> {
+  if (snapshotPollPending || !state.booted || state.booting || state.refreshing
+      || !hasHostBridge()) return
+  snapshotPollPending = true
+  try {
+    await serializeSnapshotRead(async () => {
+      if (state.booting || state.refreshing || !hasHostBridge()) return
+      let generatedAt: unknown
+      try {
+        const probe = await request<{ snapshot?: { generatedAt?: unknown } }>(
+          'getSnapshotPage', { offset: 0, limit: 1 })
+        generatedAt = probe?.snapshot?.generatedAt
+      } catch (error) {
+        if (!isMethodUnavailable(error)) throw error
+      }
+
+      if (typeof generatedAt === 'string' && generatedAt === state.generatedAt && !state.hostFailed) return
+      const snapshot = await api.getSnapshot()
+      if (snapshot.generatedAt !== state.generatedAt || state.hostFailed) applyPublishedSnapshot(snapshot)
+    })
+  } catch {
+    // Keep the last published data; a later tick retries transient bridge failures.
+  } finally {
+    snapshotPollPending = false
   }
 }
 
@@ -1019,10 +1249,13 @@ async function loadInitialSnapshot(): Promise<void> {
   if (state.booting) return
   state.booting = true
   try {
-    const snapshot = await api.getSnapshot()
-    applySnapshot(snapshot, { mockFallback: snapshot.source === 'mock' })
+    const snapshot = await serializeSnapshotRead(async () => {
+      const current = await api.getSnapshot()
+      applySnapshot(current, { mockFallback: current.source === 'mock' })
+      return current
+    })
     if (snapshot.source === 'mock') {
-      notify('Host 未配置工作区（source=mock），展示内置 Mock 数据', 'warning', 4000)
+      notify(`Host 工作区不可用：${snapshot.error ?? '未配置工作区'}，当前展示 Mock 数据`, 'warning', 5000)
     } else {
       notify(`已连接 Host · ${sourceLabel()}`, 'success')
     }
@@ -1051,12 +1284,37 @@ async function loadInitialSnapshot(): Promise<void> {
 async function init(): Promise<void> {
   if (state.booted || state.booting) return
   if (!hasHostBridge()) {
+    state.notifications = [
+      { id: 1, type: '状态变化', level: 'warn', title: 'CF123A_ShortName 落后远程 2 个提交',
+        detail: '3 个仓 BEHIND，建议执行同步（Mock）', at: new Date(Date.now() - 120_000).toISOString(), read: false },
+      { id: 2, type: 'Token 过期', level: 'err', title: 'Gitea PAT 将在 3 天后过期',
+        detail: '请到 设置 → 认证 更新 Token（Mock）', at: new Date(Date.now() - 3_600_000).toISOString(), read: false },
+      { id: 3, type: '远程同步', level: 'info', title: '组织 MBD_Org 元数据同步完成',
+        detail: '覆盖率 98.7%，部分仓失败可重试（Mock）', at: new Date(Date.now() - 10_800_000).toISOString(), read: true },
+    ]
+    state.notificationsSource = 'mock'
+    state.notificationsTotal = state.notifications.length
+    notifySeq = 3
     applyMockSnapshot('当前不在 WebView2 宿主中（浏览器 dev / CDP），展示内置 Mock 数据')
     state.booted = true
     state.booting = false
     await initJobs()
     return
   }
+  if (!notificationsUnsubscribe)
+    notificationsUnsubscribe = onNotificationsChanged(() => { void loadNotifications() })
+  if (!localStaleUnsubscribe)
+    localStaleUnsubscribe = onLocalFreshnessStale((generatedAt) => {
+      if (generatedAt > latestLocalStaleAt) latestLocalStaleAt = generatedAt
+      if (state.booted && state.source !== 'mock' && generatedAt >= state.generatedAt) {
+        state.freshness.localStale = true
+        if (generatedAt > state.generatedAt) {
+          markLocalStatesUnverified()
+          synchronizeDisplayedDetails()
+        }
+      }
+    })
+  void loadNotifications(0)
   notify('正在连接 Host 并扫描本地仓库…（首次可能 10–20s）')
   await loadInitialSnapshot()
   await initJobs()
@@ -1065,6 +1323,8 @@ async function init(): Promise<void> {
     await loadHostConfig()
     if (state.hostConfig.status === 'ready' && !state.hostConfig.workspaceRoot) {
       openModal('onboarding')
+    } else if (state.hostConfig.status === 'error') {
+      notify(`读取配置失败：${state.hostConfig.loadError}；请在设置中重试`, 'error', 6000)
     }
   } catch {
     /* 配置读取失败不阻塞主界面；标题栏仍提供“去设置”入口 */
@@ -1076,7 +1336,7 @@ async function refresh(): Promise<void> {
   state.refreshing = true
   const keepId = state.selectedComponentId
   const keepRepo = state.focusedRepoType
-  if (isMockMode()) {
+  if (!hasHostBridge()) {
     await delay(600)
     applyMockSnapshot('Mock：已重新生成快照')
     notify('已刷新（Mock 数据）', 'success')
@@ -1086,17 +1346,20 @@ async function refresh(): Promise<void> {
   }
   notify('正在重新扫描本地仓库…（大工作区约 10–20s）')
   try {
-    const snapshot = (await api.refresh()) ?? (await api.getSnapshot())
-    applySnapshot(snapshot, { mockFallback: snapshot.source === 'mock' })
-    if (keepId) {
-      state.selectedComponentId = keepId
-      state.focusedRepoType = keepRepo
-    }
+    await serializeSnapshotRead(async () => {
+      const snapshot = (await api.refresh()) ?? (await api.getSnapshot())
+      applySnapshot(snapshot, { mockFallback: snapshot.source === 'mock' })
+      if (keepId && snapshot.components.some((component) => component.componentId === keepId)) {
+        state.selectedComponentId = keepId
+        state.focusedRepoType = keepRepo
+      }
+    })
     resetCaches()
     // 手动刷新：强制重新读取 Host 单源矩阵（Host 可能已随扫描更新）。
     void loadHostActions(state.selectedComponentId, true)
     await loadActive()
-    notify(`已刷新 · ${sourceLabel()}`, 'success')
+    if (state.mockFallback) notify(`Host 工作区仍不可用：${state.snapshotError || '无法读取工作区'}`, 'warning', 6000)
+    else notify(`已刷新 · ${sourceLabel()}`, 'success')
   } catch (error) {
     notify(`刷新失败：${toErrorMessage(error)}`, 'error', 6000)
   } finally {
@@ -1325,6 +1588,8 @@ async function loadDetail(): Promise<void> {
       }
     }
     if (currentEpoch !== epoch) return
+    const snapshotRepo = repoOf(selectedComponent(), repoType)
+    if (detail.repo && snapshotRepo) copyRepoStatus(detail.repo, snapshotRepo)
     state.detail = detail
     state.detailStatus = 'ready'
     state.detailError = ''
@@ -1472,6 +1737,10 @@ async function doOpenPath(
 
 async function runAction(action: RepoAction): Promise<void> {
   if (state.action.pending) return
+  if (state.pullReview.status !== 'idle') {
+    notify('请先完成或停止 PULL 预检', 'warning')
+    return
+  }
   if (state.overlays.actionDialog || state.overlays.confirm) return
   // 已打开的确认条视为未确认：切换动作前先作废（0 写），避免旧仓/旧动作的确认被误用。
   if (state.overlays.confirmBar) closeConfirmBar()
@@ -1496,8 +1765,7 @@ async function runAction(action: RepoAction): Promise<void> {
       openCheckoutDialog(target, repo)
       return
     case 'PULL':
-      // spec §6.3：常规 PULL = 预检 + --ff-only，不弹确认。
-      void executeRepoAction('PULL', {}, false, target)
+      void beginPullReview({ componentIds: [target.componentId], repoTypes: [target.repoType] })
       return
     case 'PUSH':
       // FR-ACT-04 / D-025②：PUSH 是写远端操作，必须先经 F 区确认条，禁止零确认。
@@ -1769,12 +2037,14 @@ async function refreshSnapshot(): Promise<void> {
     return
   }
   try {
-    const snapshot = (await api.refresh()) ?? (await api.getSnapshot())
-    applySnapshotHeader(snapshot, { mockFallback: snapshot.source === 'mock' })
-    const component = selectedComponent()
-    if (component.id && !repoOf(component, state.focusedRepoType)) {
-      state.focusedRepoType = pickDefaultRepo(component)
-    }
+    await serializeSnapshotRead(async () => {
+      const snapshot = (await api.refresh()) ?? (await api.getSnapshot())
+      applySnapshotHeader(snapshot, { mockFallback: snapshot.source === 'mock' })
+      const component = selectedComponent()
+      if (component.id && !repoOf(component, state.focusedRepoType)) {
+        state.focusedRepoType = pickDefaultRepo(component)
+      }
+    })
   } catch (error) {
     notify(`操作已完成，但状态刷新失败：${toErrorMessage(error)}（请手动刷新）`, 'warning', 5000)
   }
@@ -1831,7 +2101,9 @@ async function executeRepoAction(
       at: new Date().toISOString(),
       message: headText || result.message,
     }
-    if (action === 'COMMIT') {
+    if (result.warning) {
+      notify(`${action} 已完成；${result.warning}`, 'warning', 6_500)
+    } else if (action === 'COMMIT') {
       notify(headText ? `已提交 ${headText}` : '已提交（Host 未返回 SHA）', 'success', 2800)
     } else if (action === 'CHKOUT') {
       const ref = result.branch || args.tag || args.branch || ''
@@ -1940,7 +2212,12 @@ function shortJobId(jobId: string): string {
 }
 
 function updateTaskCount(): void {
-  state.taskCount = state.jobs.filter((job) => job.active).length
+  if (isMockMode()) {
+    state.jobsActiveTotal = state.jobs.filter((job) => job.active).length
+    state.jobsHistoryTotal = state.jobs.length - state.jobsActiveTotal
+    state.jobsTotal = state.tasksSegment === 'active' ? state.jobsActiveTotal : state.jobsHistoryTotal
+  }
+  state.taskCount = state.jobsActiveTotal
 }
 
 function sortJobs(jobs: JobVm[]): JobVm[] {
@@ -2022,12 +2299,14 @@ function applyJobs(nextJobs: JobVm[]): void {
   state.jobsAt = Date.now()
   updateTaskCount()
   // P0-2 修复：列表合并只更新计数/行状态，**不**按旧 currentJobId 强制切换分段。
-  noteNewActiveJobs(added)
+  if (isMockMode()) noteNewActiveJobs(added)
 }
 
 /** 单个 JOB_UPDATED 事件：按 id 合并（事件可能乱序/重复）。 */
 function applyJobUpdate(dto: JobDto): void {
   const next = mapJob(dto)
+  const affectsPage = state.tasksSegment === 'active' || !next.active
+  if (!isMockMode() && affectsPage) jobsEventSequence += 1
   const prev = state.jobs.find((job) => job.id === next.id)
   if (prev) {
     const merged = mergeJob(prev, next)
@@ -2035,7 +2314,9 @@ function applyJobUpdate(dto: JobDto): void {
     if (prev.active && !merged.active) notifyJobTerminal(merged)
   } else {
     if (dryRunJobIds.has(next.id)) next.dryRun = true
-    state.jobs = sortJobs([...state.jobs, next])
+    const belongsToPage = state.tasksSegment === (next.active ? 'active' : 'history')
+    if (isMockMode() || (state.jobsOffset === 0 && belongsToPage))
+      state.jobs = sortJobs([...state.jobs, next]).slice(0, isMockMode() ? undefined : JOBS_PAGE_SIZE)
     if (!next.active) notifyJobTerminal(next)
     else noteNewActiveJobs([next])
   }
@@ -2044,6 +2325,9 @@ function applyJobUpdate(dto: JobDto): void {
   state.jobsError = ''
   state.jobsAt = Date.now()
   updateTaskCount()
+  if (!isMockMode() && affectsPage && !state.jobsLoading) void refreshJobs(true)
+  if (!isMockMode() && !next.active && state.overlays.drawer === 'tasks')
+    void loadBackupReviews(state.backupReviews.offset)
 }
 
 /**
@@ -2080,8 +2364,15 @@ function currentJob(): JobVm | null {
 }
 
 function setTasksSegment(segment: TasksSegment): void {
+  if (state.tasksSegment === segment) return
   state.tasksSegment = segment
   if (segment === 'active') state.tasksUnreadActive = 0
+  if (isMockMode()) updateTaskCount()
+  else {
+    state.jobs = []
+    state.jobsStatus = 'loading'
+    void loadJobsPage(0)
+  }
 }
 
 function selectJob(jobId: string): void {
@@ -2094,8 +2385,94 @@ function toggleJobExpanded(jobId: string): void {
   else state.expandedJobIds.push(jobId)
 }
 
-async function refreshJobs(silent = false): Promise<void> {
-  if (state.jobsLoading) return
+const JOBS_PAGE_SIZE = 50
+let jobsPageSize = JOBS_PAGE_SIZE
+let jobsPageSegment: TasksSegment | null = null
+let jobsPageHistory: Array<{ offset: number; limit: number }> = []
+let backupReviewSequence = 0
+let backupReviewHistory = [0]
+
+async function loadBackupReviews(offset = 0): Promise<void> {
+  if (isMockMode()) return
+  const sequence = ++backupReviewSequence
+  state.backupReviews.status = 'loading'
+  state.backupReviews.error = ''
+  try {
+    const page = await api.getBackupReviews(50, offset)
+    if (sequence !== backupReviewSequence) return
+    if (offset > 0 && page.items.length === 0 && offset >= page.total) {
+      const previous = backupReviewHistory.filter((item) => item < offset && item < page.total).at(-1) ?? 0
+      await loadBackupReviews(previous)
+      return
+    }
+    const previousIndex = backupReviewHistory.indexOf(offset)
+    backupReviewHistory = previousIndex < 0
+      ? [...backupReviewHistory, offset]
+      : backupReviewHistory.slice(0, previousIndex + 1)
+    state.backupReviews.items = page.items
+    state.backupReviews.total = page.total
+    state.backupReviews.offset = offset
+    state.backupReviews.nextOffset = page.nextOffset
+    state.backupReviews.status = 'ready'
+  } catch (error) {
+    if (sequence !== backupReviewSequence) return
+    state.backupReviews.status = 'error'
+    state.backupReviews.error = toErrorMessage(error)
+  }
+}
+
+async function previousBackupReviewsPage(): Promise<void> {
+  if (state.backupReviews.status === 'loading' || state.backupReviews.offset === 0) return
+  await loadBackupReviews(backupReviewHistory.at(-2) ?? 0)
+}
+
+async function nextBackupReviewsPage(): Promise<void> {
+  const next = state.backupReviews.nextOffset
+  if (state.backupReviews.status === 'loading' || next === null) return
+  await loadBackupReviews(next)
+}
+
+function requestBackupReview(review: BackupReviewDto): void {
+  openConfirm({
+    title: '确认已核对备份？',
+    body: '请先核对操作结果、仓库及相关备份。确认后，该操作的过期备份可在后续保留清理时删除。',
+    detail: `${review.action} · ${review.componentId ?? '组件未记录'}/${review.repoType ?? '仓类型未记录'}\n`
+      + `仓库路径：${review.localPath ?? '未记录，请检查任务与审计记录'}\n`
+      + `开始：${review.startedAt || '未记录'} · 操作：${review.id}\n`
+      + '请同时检查工作区 .trash 中的同名备份和仓库备份 ref。',
+    confirmLabel: '确认已核对',
+    danger: true,
+    onConfirm: () => {
+      closeConfirm()
+      void confirmBackupReview(review.id)
+    },
+  })
+}
+
+async function confirmBackupReview(id: string): Promise<void> {
+  if (state.backupReviews.confirmingId !== null) return
+  state.backupReviews.confirmingId = id
+  try {
+    await api.confirmBackupReview(id)
+    await loadBackupReviews(state.backupReviews.offset)
+    notify('已记录备份核对确认；过期备份将在后续清理时处理', 'success', 4_000)
+  } catch (error) {
+    notify(`保存备份核对确认失败：${toErrorMessage(error)}`, 'error', 5_000)
+  } finally {
+    state.backupReviews.confirmingId = null
+  }
+}
+
+async function loadJobsPage(offset: number, silent = false): Promise<void> {
+  const sequence = ++jobsRequestSequence
+  const eventSequence = jobsEventSequence
+  const segment = state.tasksSegment
+  if (jobsPageSegment !== segment) {
+    jobsPageSegment = segment
+    jobsPageSize = JOBS_PAGE_SIZE
+    jobsPageHistory = []
+  }
+  let reloadAfterEvent = false
   state.jobsLoading = true
   if (!silent && state.jobsStatus !== 'ready') state.jobsStatus = 'loading'
   try {
@@ -2107,21 +2484,81 @@ async function refreshJobs(silent = false): Promise<void> {
       state.jobsError = ''
       return
     }
-    const jobs = (await api.getJobs(50)).map(mapJob)
-    applyJobs(jobs)
+    const previousVisit = jobsPageHistory.findIndex((entry) => entry.offset === offset)
+    let limit = previousVisit >= 0 ? jobsPageHistory[previousVisit]!.limit : jobsPageSize
+    let page: Awaited<ReturnType<typeof api.getJobs>>
+    while (true) {
+      try {
+        page = await api.getJobs(limit, offset, segment)
+        break
+      } catch (error) {
+        if (sequence !== jobsRequestSequence) return
+        if (!(error instanceof HostError) || error.code !== 'E_RESPONSE_TOO_LARGE') throw error
+        if (limit === 1) {
+          try {
+            page = await api.getJobsWithItemPages(offset, segment)
+            break
+          } catch (pagedError) {
+            if (isMethodUnavailable(pagedError)) throw error
+            throw pagedError
+          }
+        }
+        limit = Math.max(1, Math.floor(limit / 2))
+      }
+    }
+    if (sequence !== jobsRequestSequence) return
+    if (eventSequence !== jobsEventSequence) {
+      reloadAfterEvent = true
+      return
+    }
+    jobsPageSize = limit
+    if (previousVisit >= 0) {
+      jobsPageHistory = jobsPageHistory.slice(0, previousVisit + 1)
+      jobsPageHistory[previousVisit] = { offset, limit }
+    } else jobsPageHistory.push({ offset, limit })
+    state.jobsOffset = offset
+    state.jobsTotal = page.total
+    state.jobsNextOffset = page.nextOffset
+    state.jobsActiveTotal = page.activeTotal
+    state.jobsHistoryTotal = page.historyTotal
+    applyJobs(page.jobs.map(mapJob))
     state.jobsSource = 'host'
     state.jobsStatus = 'ready'
     state.jobsError = ''
   } catch (error) {
+    if (sequence !== jobsRequestSequence) return
     state.jobsSource = 'host'
     state.jobsStatus = 'error'
     state.jobsError = isMethodUnavailable(error)
       ? `Host 任务接口未就绪（getJobs/runBatch 未实现）：${toErrorMessage(error)}`
       : toErrorMessage(error)
   } finally {
-    state.jobsLoading = false
-    updateTaskCount()
+    if (sequence === jobsRequestSequence) {
+      state.jobsLoading = false
+      updateTaskCount()
+      if (reloadAfterEvent) void loadJobsPage(offset, true)
+    }
   }
+}
+
+async function refreshJobs(silent = false): Promise<void> {
+  if (state.jobsLoading) return
+  await loadJobsPage(state.jobsOffset, silent)
+}
+
+async function refreshTaskCenter(): Promise<void> {
+  await Promise.all([refreshJobs(true), loadBackupReviews(state.backupReviews.offset)])
+}
+
+function previousJobsPage(): void {
+  const previous = jobsPageHistory.length > 1
+    ? jobsPageHistory[jobsPageHistory.length - 2]!.offset
+    : Math.max(0, state.jobsOffset - jobsPageSize)
+  void loadJobsPage(previous)
+}
+
+function nextJobsPage(): void {
+  if (state.jobsNextOffset !== null) void loadJobsPage(state.jobsNextOffset)
 }
 
 function ensureJobsLoaded(force = false): void {
@@ -2145,15 +2582,16 @@ function startJobsClock(): void {
       state.jobsError = ''
       return
     }
-    if (state.jobs.some((job) => job.active) || (state.overlays.drawer === 'tasks' && state.jobsStatus !== 'error')) {
+    if (state.taskCount > 0 || (state.overlays.drawer === 'tasks' && state.jobsStatus !== 'error')) {
       void refreshJobs(true)
     }
   }, 1_500)
 }
 
 /** 初始化作业中心（Mock 演示 / Host 订阅 + 首次拉取）。 */
-async function initJobs(): Promise<void> {
-  if (state.jobsStatus === 'ready' || state.jobsStatus === 'loading') return
+async function initJobs(force = false): Promise<void> {
+  const expectedSource = isMockMode() ? 'mock' : 'host'
+  if (!force && state.jobsSource === expectedSource && (state.jobsStatus === 'ready' || state.jobsStatus === 'loading')) return
   if (isMockMode()) {
     mock.tickMockJobs()
     applyJobs(mock.mockJobs().map(mapJob))
@@ -2163,18 +2601,222 @@ async function initJobs(): Promise<void> {
     startJobsClock()
     return
   }
+  if (state.jobsLoading) {
+    jobsRequestSequence += 1
+    state.jobsLoading = false
+  }
+  if (state.jobsSource === 'mock') {
+    state.jobs = []
+    state.jobsSource = 'host'
+    state.jobsStatus = 'idle'
+    state.jobsError = ''
+    state.jobsOffset = 0
+    state.jobsTotal = 0
+    state.jobsNextOffset = null
+    state.jobsActiveTotal = 0
+    state.jobsHistoryTotal = 0
+    state.taskCount = 0
+    state.currentJobId = ''
+    state.expandedJobIds = []
+    jobsPageHistory = []
+  }
   if (!jobsUnsubscribe) jobsUnsubscribe = onJobUpdated((job) => applyJobUpdate(job))
   await refreshJobs(true)
   startJobsClock()
 }
 
 function openTaskCenter(jobId?: string): void {
-  if (jobId) focusJob(jobId)
+  if (jobId) {
+    if (!isMockMode() && !state.jobs.some((job) => job.id === jobId)) {
+      state.tasksSegment = 'active'
+      state.jobsOffset = 0
+    }
+    focusJob(jobId)
+  }
   else if (state.tasksSegment === 'active') state.tasksUnreadActive = 0
   openDrawer('tasks')
   void ensureJobsLoaded(true)
 }
 
+let pullReviewSequence = 0
+
+function pullReviewKey(componentId: string, repoType: string): string {
+  return JSON.stringify([componentId, repoType])
+}
+
+function clearPullReview(): void {
+  state.pullReview = {
+    status: 'idle', reviewId: null, completed: 0, targetTotal: 0, items: [], choices: {}, error: '', submissionUnknown: false,
+  }
+}
+
+async function beginPullReview(params: { componentIds: string[]; repoTypes?: string[] }): Promise<void> {
+  if (state.pullReview.status !== 'idle') {
+    notify('已有 PULL 预检，请先完成或停止', 'warning')
+    return
+  }
+  const sequence = ++pullReviewSequence
+  state.pullReview = {
+    status: 'preparing', reviewId: null, completed: 0, targetTotal: 0, items: [], choices: {}, error: '', submissionUnknown: false,
+  }
+  try {
+    const reviewId = await api.beginPullReview(params)
+    if (sequence !== pullReviewSequence) {
+      try {
+        await api.cancelPullReview(reviewId)
+      } catch (error) {
+        notify(`无法停止 PULL 预检：${toErrorMessage(error)}`, 'error', 6_000)
+      }
+      return
+    }
+    state.pullReview.reviewId = reviewId
+    while (sequence === pullReviewSequence) {
+      const first = await api.getPullReview(reviewId, 0)
+      if (sequence !== pullReviewSequence) return
+      state.pullReview.completed = first.completed
+      state.pullReview.targetTotal = first.targetTotal
+      if (first.status === 'FAILED')
+        throw new HostError('E_PULL_REVIEW', first.message || 'PULL 预检失败')
+      if (first.status === 'CANCELED') {
+        clearPullReview()
+        return
+      }
+      if (first.status === 'PREPARING') {
+        await new Promise<void>((resolve) => setTimeout(resolve, 500))
+        continue
+      }
+      const rows = [...first.items]
+      const identities = new Set(rows.map((item) => pullReviewKey(item.componentId, item.repoType)))
+      if (identities.size !== rows.length)
+        throw new HostError('E_INVALID_RESPONSE', 'Host 返回了重复的 PULL 预检仓库')
+      let next = first.nextOffset
+      while (next !== null) {
+        const page = await api.getPullReview(reviewId, next)
+        if (sequence !== pullReviewSequence) return
+        if (page.status !== 'READY' || page.total !== first.total || page.targetTotal !== first.targetTotal)
+          throw new HostError('E_INVALID_RESPONSE', 'PULL 预检结果在分页期间发生变化')
+        for (const item of page.items) {
+          const key = pullReviewKey(item.componentId, item.repoType)
+          if (identities.has(key))
+            throw new HostError('E_INVALID_RESPONSE', 'Host 返回了重复的 PULL 预检仓库')
+          identities.add(key)
+          rows.push(item)
+        }
+        next = page.nextOffset
+      }
+      if (rows.length !== first.total)
+        throw new HostError('E_INVALID_RESPONSE', 'PULL 预检结果不完整')
+      state.pullReview.items = rows
+      state.pullReview.status = 'ready'
+      if (rows.length === 0) await submitPullReview()
+      return
+    }
+  } catch (error) {
+    if (sequence !== pullReviewSequence) return
+    state.pullReview.status = 'error'
+    state.pullReview.error = `PULL 预检失败：${toErrorMessage(error)}`
+  }
+}
+
+function choosePullStrategy(componentId: string, repoType: string, strategy: PullStrategy): void {
+  if (state.pullReview.status !== 'ready') return
+  if (!state.pullReview.items.some((item) => item.state === 'DIVERGED'
+    && item.componentId === componentId && item.repoType === repoType)) return
+  state.pullReview.choices[pullReviewKey(componentId, repoType)] = strategy
+  state.pullReview.error = ''
+}
+
+function applyPullStrategyToAll(strategy: PullStrategy): void {
+  if (state.pullReview.status !== 'ready') return
+  for (const item of state.pullReview.items) {
+    if (item.state === 'DIVERGED')
+      state.pullReview.choices[pullReviewKey(item.componentId, item.repoType)] = strategy
+  }
+  state.pullReview.error = ''
+}
+
+function pullDecisionChunks(reviewId: string, decisions: PullReviewDecision[]): PullReviewDecision[][] {
+  const chunks: PullReviewDecision[][] = []
+  let chunk: PullReviewDecision[] = []
+  const encoder = new TextEncoder()
+  for (const decision of decisions) {
+    const candidate = [...chunk, decision]
+    if (encoder.encode(JSON.stringify({ reviewId, decisions: candidate })).byteLength > 48 * 1024) {
+      if (chunk.length === 0) throw new HostError('E_INVALID_ARGUMENT', '单条 PULL 策略选择超过请求大小限制')
+      chunks.push(chunk)
+      chunk = [decision]
+      if (encoder.encode(JSON.stringify({ reviewId, decisions: chunk })).byteLength > 48 * 1024)
+        throw new HostError('E_INVALID_ARGUMENT', '单条 PULL 策略选择超过请求大小限制')
+    } else {
+      chunk = candidate
+    }
+  }
+  if (chunk.length > 0) chunks.push(chunk)
+  return chunks
+}
+
+async function submitPullReview(): Promise<void> {
+  const review = state.pullReview
+  if (review.status !== 'ready' || !review.reviewId) return
+  const decisions: PullReviewDecision[] = []
+  for (const item of review.items) {
+    if (item.state !== 'DIVERGED') continue
+    const strategy = review.choices[pullReviewKey(item.componentId, item.repoType)]
+    if (!strategy) {
+      review.error = '请为每个分叉仓选择 Merge 或 Rebase，或停止 PULL'
+      return
+    }
+    decisions.push({ componentId: item.componentId, repoType: item.repoType, strategy })
+  }
+  const sequence = pullReviewSequence
+  review.status = 'submitting'
+  review.error = ''
+  try {
+    for (const chunk of pullDecisionChunks(review.reviewId, decisions))
+      await api.setPullReviewChoices(review.reviewId, chunk)
+  } catch (error) {
+    if (sequence !== pullReviewSequence) return
+    review.status = 'ready'
+    review.error = `保存 PULL 选择失败：${toErrorMessage(error)}`
+    return
+  }
+  try {
+    const result = await api.executePullReview(review.reviewId)
+    if (sequence !== pullReviewSequence) return
+    clearPullReview()
+    notify(`已提交 PULL · job ${shortJobId(result.jobId)}（${result.total} 仓）`, 'success', 4_200)
+    await refreshJobs(true)
+    openTaskCenter(result.jobId)
+  } catch (error) {
+    if (sequence !== pullReviewSequence) return
+    review.status = 'error'
+    review.submissionUnknown = true
+    review.error = `PULL 提交结果未知：${toErrorMessage(error)}；请先检查任务中心，勿重复提交`
+  }
+}
+
+async function cancelPullReview(): Promise<void> {
+  const review = state.pullReview
+  if (review.status === 'idle' || review.status === 'submitting' || review.status === 'canceling') return
+  ++pullReviewSequence
+  if (review.submissionUnknown) {
+    clearPullReview()
+    openTaskCenter()
+    return
+  }
+  if (!review.reviewId) {
+    clearPullReview()
+    return
+  }
+  review.status = 'canceling'
+  try {
+    await api.cancelPullReview(review.reviewId)
+    clearPullReview()
+  } catch (error) {
+    review.status = 'error'
+    review.error = `无法停止 PULL 预检：${toErrorMessage(error)}`
+  }
+}
 // ───────────────────────────── M2b 批量入口 ─────────────────────────────
 
 /** 有效的已勾选组件（过滤掉已不在快照里的 id）。 */
@@ -2213,6 +2855,9 @@ function batchActionState(kind: BatchKind): { enabled: boolean; title: string; b
   }
   if (batchCommandsBlocked()) {
     return { enabled: false, blocked: true, title: `${batchCommandsHint()} [${batchActionLabel(kind)} 未提交]` }
+  }
+  if (state.remoteOffline.offline && (kind === 'FETCH' || kind === 'PULL' || kind === 'SYNC')) {
+    return { enabled: false, blocked: true, title: `离线/远程不可达：恢复连接并刷新后才能执行 ${kind}` }
   }
   return { enabled: true, blocked: false, title: def?.title ?? batchActionLabel(kind) }
 }
@@ -2316,7 +2961,7 @@ function openBatchConfirm(kind: BatchConfirmKind, componentIds: string[]): void 
     },
     PULL: {
       title: `批量 PULL ${count} 个组件？`,
-      body: `将对 ${count} 个组件的 ${repoCount} 个仓执行 PULL（拉取 origin 并快进合并）。本地有未提交改动或已分叉的仓将失败/跳过，不整体回滚；不自动 stash。逐仓结果提交后可在任务中心查看。`,
+      body: `将预检 ${count} 个组件的 ${repoCount} 个仓；分叉仓需逐仓选择 Merge 或 Rebase。本地有未提交改动的仓将失败或跳过，不自动 stash，也不整体回滚。逐仓结果可在任务中心查看。`,
       confirmLabel: '确认 PULL',
       danger: true,
     },
@@ -2336,7 +2981,8 @@ function openBatchConfirm(kind: BatchConfirmKind, componentIds: string[]): void 
     danger: entry.danger,
     onConfirm: () => {
       closeConfirm()
-      void submitBatch(kind, { componentIds })
+      if (kind === 'PULL') void beginPullReview({ componentIds })
+      else void submitBatch(kind, { componentIds })
     },
   })
 }
@@ -2431,6 +3077,10 @@ function jobsApiUnavailable(): boolean {
  * 用户确认后才调用 runBatch（未确认 = 0 写）。
  */
 function requestBatch(kind: BatchKind): void {
+  if (state.pullReview.status !== 'idle') {
+    notify('请先完成或停止 PULL 预检', 'warning')
+    return
+  }
   // 未实现项（批量 COMMIT/PUSH）在三处入口显式禁用；万一路径触达也明确提示，不静默失败。
   const def = batchActionDef(kind)
   if (def && !def.implemented) {
@@ -2596,7 +3246,12 @@ async function cancelJob(jobId: string): Promise<void> {
       if (prev.active) notifyJobTerminal(patched)
       updateTaskCount()
     }
-    await refreshJobs(true)
+    if (returned && terminalStates.includes(returned.state)) {
+      state.tasksSegment = 'history'
+      await loadJobsPage(0, true)
+    } else {
+      await refreshJobs(true)
+    }
     focusJob(jobId)
     notify(`已请求取消 ${shortJobId(jobId)}：已开始仓取消、未开始仓保持原状（合作式，不整体回滚；终态以实际扫描为准）`, 'info', 3_800)
   } catch (error) {
@@ -2610,7 +3265,7 @@ async function cancelJob(jobId: string): Promise<void> {
 }
 
 /** 任务中心：仅重试失败/取消/中断项（成功仓不重跑）。 */
-async function retryFailed(jobId: string): Promise<void> {
+async function retryFailed(jobId: string, confirmUnknown = false): Promise<void> {
   if (!jobId) return
   try {
     if (isMockMode()) {
@@ -2624,17 +3279,32 @@ async function retryFailed(jobId: string): Promise<void> {
       notify(`已提交重试作业 · job ${shortJobId(result.jobId)}（仅 ${result.total} 个失败/取消项）`, 'success', 4_200)
       return
     }
-    const result = await api.retryFailed(jobId)
-    await refreshJobs(true)
+    const result = await api.retryFailed(jobId, confirmUnknown)
     if (result.accepted && result.jobId) {
+      state.tasksSegment = 'active'
+      state.tasksUnreadActive = 0
+      await loadJobsPage(0, true)
       focusJob(result.jobId)
       notify(`已提交重试作业 · job ${shortJobId(result.jobId)}（仅 ${result.total || '—'} 项）`, 'success', 4_200)
     } else {
+      await refreshJobs(true)
       // 契约：无可重试项时 { jobId:null, accepted:false, retried:0 }，不创建空作业。
       notify('该作业没有可重试的失败/取消项', 'warning', 4_000)
     }
   } catch (error) {
-    if (isMethodUnavailable(error)) notify('Host 未实现 retryFailed（M2b 后端未就绪）', 'warning', 5_000)
+    if (error instanceof HostError && error.code === 'E_CONFIRM_REQUIRED' && !confirmUnknown) {
+      openConfirm({
+        title: '结果未知，重试前请先核对',
+        body: error.message,
+        detail: '请检查对应仓库、分支及远端的实际状态；确认重试可能重复执行操作。',
+        confirmLabel: '已核对，确认重试',
+        danger: true,
+        onConfirm: () => {
+          closeConfirm()
+          void retryFailed(jobId, true)
+        },
+      })
+    } else if (isMethodUnavailable(error)) notify('Host 未实现 retryFailed（M2b 后端未就绪）', 'warning', 5_000)
     else if (error instanceof HostError && error.code === 'E_JOB_NOT_FOUND')
       notify(`重试失败：任务不存在或已被淘汰（${shortJobId(jobId)}）`, 'warning', 4_000)
     else notify(`重试失败项失败：${toErrorMessage(error)}`, 'error', 5_000)
@@ -2885,13 +3555,19 @@ async function loadComponentManagement(): Promise<void> {
 }
 
 async function loadHostConfig(): Promise<void> {
+  const sequence = ++hostConfigLoadSequence
   state.hostConfig = { ...state.hostConfig, status: 'loading', loadError: '' }
   try {
-    if (!hasHostBridge() || state.mockFallback) {
-      state.hostConfig = { ...state.hostConfig, status: 'ready' }
-      return
-    }
+    if (!hasHostBridge()) throw new Error('未连接 Host，无法读取配置')
     const data = await api.getConfig()
+    if (sequence !== hostConfigLoadSequence) return
+    const nullableString = (value: unknown) => value === null || typeof value === 'string'
+    if (!data || !nullableString(data.workspaceRoot) || !nullableString(data.giteaBaseUrl)
+        || !nullableString(data.giteaOrg) || typeof data.allowInsecureHttp !== 'boolean'
+        || typeof data.hasToken !== 'boolean' || typeof data.configPath !== 'string')
+      throw new Error('Host 返回的配置不完整')
+    if (data.loadError?.startsWith('配置文件读取失败'))
+      throw new Error(`${data.loadError}；请检查配置文件后重启应用`)
     state.hostConfig = {
       status: 'ready',
       workspaceRoot: data.workspaceRoot ?? '',
@@ -2903,18 +3579,64 @@ async function loadHostConfig(): Promise<void> {
       loadError: data.loadError ?? '',
     }
   } catch (error) {
+    if (sequence !== hostConfigLoadSequence) return
     state.hostConfig = { ...state.hostConfig, status: 'error', loadError: toErrorMessage(error) }
   }
 }
 
-async function saveHostConfig(input: { workspaceRoot: string; giteaBaseUrl?: string; giteaOrg?: string; token?: string; clearToken?: boolean; allowInsecureHttp?: boolean }): Promise<{ ok: boolean; message: string }> {
+type HostConfigInput = { workspaceRoot: string; giteaBaseUrl?: string; giteaOrg?: string; token?: string; clearToken?: boolean; allowInsecureHttp?: boolean }
+type ConfigActionResult = { ok: boolean; message: string; cancelled?: boolean; restarting?: boolean }
+
+function connectionSettingsChanged(input: HostConfigInput): boolean {
+  const current = state.hostConfig
+  if (current.status !== 'ready') return true
+  const workspace = (value: string) => value.trim().replace(/[\\/]+$/, '').toLowerCase()
+  const url = (value: string) => value.trim().replace(/\/+$/, '')
+  return workspace(input.workspaceRoot) !== workspace(current.workspaceRoot)
+    || (input.giteaBaseUrl !== undefined && url(input.giteaBaseUrl) !== url(current.giteaBaseUrl))
+    || (input.giteaOrg !== undefined && input.giteaOrg.trim() !== current.giteaOrg.trim())
+    || (input.allowInsecureHttp !== undefined && input.allowInsecureHttp !== current.allowInsecureHttp)
+    || !!input.token?.trim()
+    || (!!input.clearToken && current.hasToken)
+}
+
+function confirmConfigRestart(): Promise<boolean> {
+  if (state.overlays.confirm) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    openConfirm({
+      title: '保存并自动重启？',
+      body: '连接配置变更后将自动重启。正在执行和排队的任务会被中断，不会自动重新运行。',
+      detail: '请在重启后到任务中心核对中断任务的实际结果。',
+      confirmLabel: '继续',
+      danger: true,
+      onConfirm: () => { closeConfirm(); resolve(true) },
+      onCancel: () => resolve(false),
+    })
+  })
+}
+
+async function saveHostConfig(input: HostConfigInput): Promise<ConfigActionResult> {
+  if (state.hostConfig.status !== 'ready')
+    return { ok: false, message: `配置读取未完成或失败，未保存：${state.hostConfig.loadError || '请重新读取配置后重试'}` }
+  const configBeforeConfirmation = state.hostConfig
+  if (connectionSettingsChanged(input) && !(await confirmConfigRestart())) {
+    return { ok: false, cancelled: true, message: '已取消，配置未保存。' }
+  }
+  if (state.hostConfig.status !== 'ready' || state.hostConfig !== configBeforeConfirmation)
+    return { ok: false, message: '配置读取状态已变化，未保存；请检查配置后重新提交。' }
+  let saved: { saved: boolean; restartRequired: boolean; restarting: boolean; configPath: string }
   try {
-    const result = await api.saveConfig(input)
-    await loadHostConfig()
-    return { ok: true, message: `配置已保存：${result.configPath}。请重启应用后生效。` }
+    saved = await api.saveConfig(input)
+    if (!saved.saved) return { ok: false, message: '配置保存失败；当前进程仍使用旧配置。' }
   } catch (error) {
+    if (error instanceof HostError && error.code === 'E_TIMEOUT')
+      return { ok: false, message: '等待保存结果超时；Host 可能仍在保存并自动重启，请勿重复提交，稍后检查配置。' }
     return { ok: false, message: toErrorMessage(error) }
   }
+  if (!saved.restartRequired) return { ok: true, message: `配置已保存：${saved.configPath}。无需重启。` }
+  if (!saved.restarting)
+    return { ok: false, message: '配置已保存，但重启状态未确认；当前进程仍使用旧配置，请检查后重新启动。' }
+  return { ok: true, restarting: true, message: '配置已保存，正在重启应用。' }
 }
 
 async function testGitea(input: { giteaBaseUrl?: string; giteaOrg?: string; token?: string; allowInsecureHttp?: boolean }): Promise<{ ok: boolean; message: string }> {
@@ -2926,11 +3648,14 @@ async function testGitea(input: { giteaBaseUrl?: string; giteaOrg?: string; toke
   }
 }
 
-async function restartApp(): Promise<void> {
+async function restartApp(): Promise<ConfigActionResult> {
+  if (!(await confirmConfigRestart())) return { ok: false, cancelled: true, message: '已取消重启。' }
   try {
-    await api.restartApp()
+    const result = await api.restartApp()
+    if (!result.restarting) throw new Error('新实例未启动')
+    return { ok: true, restarting: true, message: '正在重启应用。' }
   } catch (error) {
-    notify(`重启失败：${toErrorMessage(error)}`, 'error')
+    return { ok: false, message: `重启失败；当前进程仍使用旧配置。${toErrorMessage(error)}` }
   }
 }
 async function loadDeletePending(): Promise<void> {
@@ -2968,9 +3693,20 @@ async function fixRepo(componentId: string, repoType: string, kind: 'FIX_UPSTREA
 }
 async function undoCreate(jobId: string): Promise<void> {
   try {
-    await api.undoCreate(jobId)
-    notify(`已撤销 CREATE 作业 ${jobId.slice(0, 12)}… 创建的分支`, 'success')
-    await refresh()
+    const result = await api.undoCreate(jobId)
+    if (!result.accepted) {
+      notify('撤销任务未被接受，未执行分支删除', 'warning')
+      return
+    }
+    if (!result.jobId) {
+      notify('撤销任务已受理，但 Host 未返回作业编号，请检查任务中心', 'warning')
+      return
+    }
+    state.tasksSegment = 'active'
+    state.tasksUnreadActive = 0
+    await loadJobsPage(0, true)
+    focusJob(result.jobId)
+    notify(`已提交撤销作业 ${shortJobId(result.jobId)}，请在任务中心查看执行结果`, 'info')
   } catch (error) {
     notify(`撤销失败：${toErrorMessage(error)}`, 'error')
   }
@@ -3640,6 +4376,10 @@ function focusSearch(): void {
 }
 
 function closeTopOverlay(): void {
+  if (state.pullReview.status !== 'idle') {
+    void cancelPullReview()
+    return
+  }
   if (state.overlays.contextMenu) {
     closeContextMenu()
     return
@@ -3688,6 +4428,7 @@ function closeTopOverlay(): void {
 
 function tickNow(): void {
   state.now = Date.now()
+  void pollPublishedSnapshot()
 }
 
 async function loadHostInfo(): Promise<void> {
@@ -3730,7 +4471,10 @@ export interface WorkbenchStore {
   isMockMode: typeof isMockMode
   notify: typeof notify
   dismissToast: typeof dismissToast
+  loadNotifications: typeof loadNotifications
+  markNotificationRead: typeof markNotificationRead
   markAllRead: typeof markAllRead
+  clearNotifications: typeof clearNotifications
   pushNotification: typeof pushNotification
   openDrawer: typeof openDrawer
   closeDrawer: typeof closeDrawer
@@ -3770,6 +4514,19 @@ export interface WorkbenchStore {
   // M2b 任务中心 / 批量入口
   initJobs: typeof initJobs
   refreshJobs: typeof refreshJobs
+  refreshTaskCenter: typeof refreshTaskCenter
+  loadJobsPage: typeof loadJobsPage
+  previousJobsPage: typeof previousJobsPage
+  nextJobsPage: typeof nextJobsPage
+  loadBackupReviews: typeof loadBackupReviews
+  previousBackupReviewsPage: typeof previousBackupReviewsPage
+  nextBackupReviewsPage: typeof nextBackupReviewsPage
+  requestBackupReview: typeof requestBackupReview
+  beginPullReview: typeof beginPullReview
+  choosePullStrategy: typeof choosePullStrategy
+  applyPullStrategyToAll: typeof applyPullStrategyToAll
+  submitPullReview: typeof submitPullReview
+  cancelPullReview: typeof cancelPullReview
   ensureJobsLoaded: typeof ensureJobsLoaded
   activeJobs: typeof activeJobs
   historyJobs: typeof historyJobs
@@ -3867,7 +4624,10 @@ export const workbench: WorkbenchStore = {
   isMockMode,
   notify,
   dismissToast,
+  loadNotifications,
+  markNotificationRead,
   markAllRead,
+  clearNotifications,
   pushNotification,
   openDrawer,
   closeDrawer,
@@ -3906,6 +4666,19 @@ export const workbench: WorkbenchStore = {
   selectAllVisible,
   initJobs,
   refreshJobs,
+  refreshTaskCenter,
+  loadJobsPage,
+  previousJobsPage,
+  nextJobsPage,
+  loadBackupReviews,
+  previousBackupReviewsPage,
+  nextBackupReviewsPage,
+  requestBackupReview,
+  beginPullReview,
+  choosePullStrategy,
+  applyPullStrategyToAll,
+  submitPullReview,
+  cancelPullReview,
   ensureJobsLoaded,
   activeJobs,
   historyJobs,

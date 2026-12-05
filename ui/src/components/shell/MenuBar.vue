@@ -29,7 +29,7 @@ const BASE_MENUS: MenuDef[] = [
     key: 'edit',
     label: '编辑(E)',
     items: [
-      { key: 'edit.search', label: '搜索', shortcut: 'Ctrl+K' },
+      { key: 'edit.search', label: '搜索', shortcut: 'Ctrl+F / Ctrl+K' },
       { key: 'edit.copyPath', label: '复制所选路径' },
       { key: 'edit.selectAll', label: '全选筛选结果', shortcut: 'Ctrl+A' },
     ],

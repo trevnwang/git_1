@@ -133,7 +133,7 @@ export interface SnapshotDto {
   capabilities?: CapabilitiesDto | null
   /**
    * 远程阶段离线/不可达标记（M2b-2 Host 可选字段）。
-   * 缺省时由 `source=local` + `error` / `freshness.remoteStale` 保守推断，绝不伪造“在线”。
+   * 缺省时由本地或远程缓存快照中的错误标记保守推断，绝不伪造“在线”。
    */
   offline?: boolean | null
   /** 远程阶段错误摘要（离线原因；服务端可选，不含 token）。 */
@@ -264,6 +264,7 @@ export interface RepoActionResultDto {
   durationMs?: number
   errorCode?: string
   message?: string
+  warning?: string
   /** CHKOUT 自动 stash 成功时的引用（如 stash@{0}），供 Toast 提示恢复入口。 */
   stashRef?: string
 }
@@ -379,9 +380,75 @@ export interface RunBatchResultDto {
   skipped: number
 }
 
-/** getJobs 响应（契约：{jobs}）。 */
+export type PullStrategy = 'MERGE' | 'REBASE'
+
+export interface PullReviewItemDto {
+  componentId: string
+  repoType: string
+  repoName: string | null
+  branch: string | null
+  localHead: string | null
+  remoteHead: string | null
+  state: 'DIVERGED' | 'FAILED'
+  errorCode: string | null
+  message: string | null
+}
+
+export interface PullReviewPageDto {
+  status: 'PREPARING' | 'READY' | 'FAILED' | 'CANCELED'
+  completed: number
+  targetTotal: number
+  items: PullReviewItemDto[]
+  total: number
+  nextOffset: number | null
+  message: string | null
+}
+
+export interface PullReviewDecision {
+  componentId: string
+  repoType: string
+  strategy: PullStrategy
+}
+
+/** getJobs 响应（当前页、筛选后总数及全量分段计数）。 */
 export interface JobsDto {
   jobs: JobDto[]
+  total: number
+  nextOffset: number | null
+  activeTotal: number
+  historyTotal: number
+}
+
+export interface NotificationDto {
+  id: number
+  type: string
+  level: 'info' | 'warn' | 'err'
+  title: string
+  detail: string
+  at: string
+  read: boolean
+}
+
+export interface NotificationPageDto {
+  items: NotificationDto[]
+  total: number
+  unread: number
+}
+
+export interface BackupReviewDto {
+  id: string
+  action: string
+  componentId: string | null
+  repoType: string | null
+  localPath: string | null
+  startedAt: string
+  jobId: string | null
+}
+
+export interface BackupReviewPageDto {
+  items: BackupReviewDto[]
+  total: number
+  nextOffset: number | null
 }
 
 // ───────────────────────────── M2b-2 操作审计 / 备份 ref ─────────────────────────────
@@ -545,9 +612,20 @@ export type RequestMethod =
   | 'getHostInfo'
   | 'runBatch'
   | 'getJobs'
+  | 'getJobsItemPage'
   | 'getJob'
   | 'cancelJob'
   | 'retryFailed'
+  | 'getNotifications'
+  | 'markNotificationRead'
+  | 'clearNotifications'
+  | 'getBackupReviews'
+  | 'confirmBackupReview'
+  | 'beginPullReview'
+  | 'getPullReview'
+  | 'setPullReviewChoices'
+  | 'executePullReview'
+  | 'cancelPullReview'
   | 'getOperationLog'
   | 'exportOperationLog'
   | 'getBackupRefs'
@@ -582,9 +660,20 @@ export const TIMEOUTS: Record<RequestMethod, number> = {
   // 批量提交只返回 jobId（异步执行），取消/重试为短 RPC；列表读取供任务中心轮询兜底。
   runBatch: 30_000,
   getJobs: 5_000,
+  getJobsItemPage: 5_000,
   getJob: 5_000,
   cancelJob: 10_000,
   retryFailed: 15_000,
+  getNotifications: 5_000,
+  markNotificationRead: 5_000,
+  clearNotifications: 5_000,
+  getBackupReviews: 10_000,
+  confirmBackupReview: 10_000,
+  beginPullReview: 30_000,
+  getPullReview: 10_000,
+  setPullReviewChoices: 10_000,
+  executePullReview: 30_000,
+  cancelPullReview: 10_000,
   // M2b-2：审计查询/导出为只读 DB/文件操作；备份 ref 恢复是 git 写（备份 sha 读回）。
   getOperationLog: 15_000,
   exportOperationLog: 30_000,
@@ -595,9 +684,9 @@ export const TIMEOUTS: Record<RequestMethod, number> = {
   unbindComponent: 120_000,
   getComponentManagement: 5_000,
   getConfig: 5_000,
-  saveConfig: 10_000,
+  saveConfig: 60_000,
   testGitea: 45_000,
-  restartApp: 5_000,
+  restartApp: 35_000,
   undoCreate: 60_000,
   getDeletePending: 5_000,
   cancelDeletePending: 10_000,
@@ -702,9 +791,11 @@ let listenerBridge: WebView2Bridge | null = null
 
 /** JOB_UPDATED 事件订阅者（Host → UI 推送；Mock 模式由 store 轮询兜底）。 */
 const jobListeners = new Set<(job: JobDto) => void>()
+const notificationListeners = new Set<() => void>()
+const localStaleListeners = new Set<(generatedAt: string) => void>()
 
 function hasListeners(): boolean {
-  return pending.size > 0 || jobListeners.size > 0
+  return pending.size > 0 || jobListeners.size > 0 || notificationListeners.size > 0 || localStaleListeners.size > 0
 }
 
 function attachListener(bridge: WebView2Bridge) {
@@ -736,6 +827,22 @@ function onBridgeMessage(event: MessageEvent<unknown>) {
   if (eventName === 'JOB_UPDATED' || eventName === 'JOB.UPDATED') {
     const job = normalizeJobUpdatedEvent(reply)
     if (job) dispatchJobUpdate(job)
+    return
+  }
+  if (eventName === 'NOTIFICATIONS_UPDATED') {
+    for (const listener of [...notificationListeners]) {
+      try { listener() }
+      catch (error) { console.error('通知更新回调失败', error) }
+    }
+    return
+  }
+  if (eventName === 'LOCAL_FRESHNESS_STALE') {
+    const generatedAt = readString(reply, 'generatedAt')
+    if (!generatedAt) return
+    for (const listener of [...localStaleListeners]) {
+      try { listener(generatedAt) }
+      catch (error) { console.error('本地过期状态回调失败', error) }
+    }
     return
   }
 
@@ -822,6 +929,28 @@ export function onJobUpdated(listener: (job: JobDto) => void): () => void {
   attachListener(bridge)
   return () => {
     jobListeners.delete(listener)
+    detachIfIdle()
+  }
+}
+
+export function onNotificationsChanged(listener: () => void): () => void {
+  const bridge = getBridge()
+  if (!bridge) return () => undefined
+  notificationListeners.add(listener)
+  attachListener(bridge)
+  return () => {
+    notificationListeners.delete(listener)
+    detachIfIdle()
+  }
+}
+
+export function onLocalFreshnessStale(listener: (generatedAt: string) => void): () => void {
+  const bridge = getBridge()
+  if (!bridge) return () => undefined
+  localStaleListeners.add(listener)
+  attachListener(bridge)
+  return () => {
+    localStaleListeners.delete(listener)
     detachIfIdle()
   }
 }
@@ -1363,6 +1492,7 @@ export function normalizeRepoActionResult(value: unknown): RepoActionResultDto {
     // Host 错误码字段既可能是 errorCode，也可能是桥接层的 code；两者都保留以便完整映射。
     errorCode: readString(record, 'errorCode') ?? readString(record, 'code'),
     message: readString(record, 'message'),
+    warning: readString(record, 'warning'),
     stashRef: readString(record, 'stashRef'),
   }
 }
@@ -1479,7 +1609,123 @@ export function normalizeJobs(value: unknown): JobsDto {
     const job = normalizeJob(item)
     if (job) jobs.push(job)
   }
-  return { jobs }
+  const active = jobs.filter((job) => job.state === 'PENDING' || job.state === 'RUNNING').length
+  const next = record && prop(record, 'nextOffset')
+  return {
+    jobs,
+    total: record ? readNumber(record, 'total', jobs.length) : jobs.length,
+    nextOffset: typeof next === 'number' && Number.isSafeInteger(next) && next >= 0 ? next : null,
+    activeTotal: record ? readNumber(record, 'activeTotal', active) : active,
+    historyTotal: record ? readNumber(record, 'historyTotal', jobs.length - active) : jobs.length - active,
+  }
+}
+
+export function normalizeNotificationPage(value: unknown): NotificationPageDto {
+  const record = asRecord(parseMaybeJson(value))
+  const items = record && readArray(record, 'items')
+  const total = record && prop(record, 'total')
+  const unread = record && prop(record, 'unread')
+  if (!items || typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0
+    || typeof unread !== 'number' || !Number.isSafeInteger(unread) || unread < 0 || unread > total) {
+    throw new HostError('E_INVALID_RESPONSE', 'Host 返回的通知分页无效')
+  }
+
+  const notifications = items.map((item): NotificationDto => {
+    const row = asRecord(item)
+    if (!row) throw new HostError('E_INVALID_RESPONSE', 'Host 返回的通知记录无效')
+    const id = prop(row, 'id')
+    const type = readString(row, 'type')
+    const level = readString(row, 'level')
+    const title = readString(row, 'title')
+    const detail = readString(row, 'detail')
+    const at = readString(row, 'at')
+    const read = prop(row, 'read')
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1
+      || !type || (level !== 'info' && level !== 'warn' && level !== 'err')
+      || !title || detail === undefined || !at || typeof read !== 'boolean') {
+      throw new HostError('E_INVALID_RESPONSE', 'Host 返回的通知记录无效')
+    }
+    return { id, type, level, title, detail, at, read }
+  })
+  if (notifications.length > total) throw new HostError('E_INVALID_RESPONSE', 'Host 返回的通知数量无效')
+  return { items: notifications, total, unread }
+}
+
+export function normalizeBackupReviewPage(value: unknown): BackupReviewPageDto {
+  const record = asRecord(parseMaybeJson(value))
+  const items = record && readArray(record, 'items')
+  const total = record && prop(record, 'total')
+  const next = record && prop(record, 'nextOffset')
+  if (!items || typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0
+    || (next !== null && (typeof next !== 'number' || !Number.isSafeInteger(next) || next < 0))
+    || items.length > total) {
+    throw new HostError('E_INVALID_RESPONSE', 'Host 返回的备份核对分页无效')
+  }
+  const reviews = items.map((item): BackupReviewDto => {
+    const row = asRecord(item)
+    if (!row) throw new HostError('E_INVALID_RESPONSE', 'Host 返回的备份核对记录无效')
+    const id = readString(row, 'id')
+    const action = readString(row, 'action')
+    const startedAt = readString(row, 'startedAt')
+    const optional = ['componentId', 'repoType', 'localPath', 'jobId']
+    if (!id || !action || startedAt === undefined
+      || optional.some((key) => prop(row, key) != null && typeof prop(row, key) !== 'string')) {
+      throw new HostError('E_INVALID_RESPONSE', 'Host 返回的备份核对记录无效')
+    }
+    return {
+      id, action, startedAt,
+      componentId: readNullableString(row, 'componentId'),
+      repoType: readNullableString(row, 'repoType'),
+      localPath: readNullableString(row, 'localPath'),
+      jobId: readNullableString(row, 'jobId'),
+    }
+  })
+  return { items: reviews, total, nextOffset: next }
+}
+
+export function normalizePullReviewPage(value: unknown): PullReviewPageDto {
+  const record = asRecord(parseMaybeJson(value))
+  const status = record && readString(record, 'status')
+  const completed = record && prop(record, 'completed')
+  const targetTotal = record && prop(record, 'targetTotal')
+  const total = record && prop(record, 'total')
+  const next = record && prop(record, 'nextOffset')
+  const items = record && readArray(record, 'items')
+  if (!record || (status !== 'PREPARING' && status !== 'READY' && status !== 'FAILED' && status !== 'CANCELED')
+    || typeof completed !== 'number' || !Number.isSafeInteger(completed) || completed < 0
+    || typeof targetTotal !== 'number' || !Number.isSafeInteger(targetTotal) || targetTotal < completed
+    || (status === 'READY' && completed !== targetTotal)
+    || typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0
+    || (next !== null && (typeof next !== 'number' || !Number.isSafeInteger(next) || next < 0))
+    || !items || items.length > total
+    || (prop(record, 'message') != null && typeof prop(record, 'message') !== 'string')) {
+    throw new HostError('E_INVALID_RESPONSE', 'Host 返回的 PULL 预检分页无效')
+  }
+  const rows = items.map((value): PullReviewItemDto => {
+    const row = asRecord(value)
+    if (!row) throw new HostError('E_INVALID_RESPONSE', 'Host 返回的 PULL 预检记录无效')
+    const componentId = readString(row, 'componentId')
+    const repoType = readString(row, 'repoType')
+    const rowState = readString(row, 'state')
+    const optional = ['repoName', 'branch', 'localHead', 'remoteHead', 'errorCode', 'message']
+    if (!componentId || !repoType || (rowState !== 'DIVERGED' && rowState !== 'FAILED')
+      || optional.some((key) => prop(row, key) != null && typeof prop(row, key) !== 'string')
+      || (rowState === 'DIVERGED'
+        && (!readString(row, 'branch') || !readString(row, 'localHead') || !readString(row, 'remoteHead')))
+      || (rowState === 'FAILED' && !readString(row, 'message'))) {
+      throw new HostError('E_INVALID_RESPONSE', 'Host 返回的 PULL 预检记录无效')
+    }
+    return {
+      componentId, repoType, state: rowState,
+      repoName: readNullableString(row, 'repoName'),
+      branch: readNullableString(row, 'branch'),
+      localHead: readNullableString(row, 'localHead'),
+      remoteHead: readNullableString(row, 'remoteHead'),
+      errorCode: readNullableString(row, 'errorCode'),
+      message: readNullableString(row, 'message'),
+    }
+  })
+  return { status, completed, targetTotal, items: rows, total, nextOffset: next, message: readNullableString(record, 'message') }
 }
 
 /** normalize runBatch / retryFailed 响应（契约 `{jobId,accepted,total,skipped}`）。 */
@@ -1795,6 +2041,60 @@ async function getPagedSnapshot(refresh: boolean): Promise<SnapshotDto> {
   return combined!
 }
 
+async function getJobsWithItemPages(offset: number, segment?: 'active' | 'history'): Promise<JobsDto> {
+  const isCount = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+  let itemOffset = 0
+  let snapshotId: string | undefined
+  let metadata: string | undefined
+  let combined: JobDto | undefined
+  let totals: Omit<JobsDto, 'jobs'> | undefined
+  for (;;) {
+    const raw = await request<unknown>('getJobsItemPage', { snapshotId, offset, segment, itemOffset, itemLimit: 100 })
+    const page = asRecord(raw)
+    const row = page && asRecord(page['job'])
+    const rawItems = row && readArray(row, 'items')
+    const job = row && normalizeJob(row)
+    if (!page || typeof page['snapshotId'] !== 'string' || !page['snapshotId']
+      || (snapshotId !== undefined && snapshotId !== page['snapshotId'])
+      || !isCount(page['total']) || !isCount(page['activeTotal']) || !isCount(page['historyTotal'])
+      || page['itemOffset'] !== itemOffset || !row || !isCount(row['total'])
+      || !rawItems || !job || job.items.length !== rawItems.length || job.total !== row['total']) {
+      throw new HostError('E_INVALID_RESPONSE', 'Host 返回的任务逐仓分页无效')
+    }
+
+    const jobEnd = offset + 1
+    const jobNext = page['nextOffset']
+    if ((jobNext !== null && !isCount(jobNext)) || jobEnd > page['total']
+      || (jobEnd < page['total'] ? jobNext !== jobEnd : jobNext !== null)) {
+      throw new HostError('E_INVALID_RESPONSE', 'Host 返回的任务分页范围无效')
+    }
+    const end = itemOffset + job.items.length
+    const itemNext = page['nextItemOffset']
+    if (end > job.total || (itemNext === null
+      ? end !== job.total
+      : itemNext !== end || end >= job.total || end === itemOffset)) {
+      throw new HostError('E_INVALID_RESPONSE', 'Host 返回的逐仓分页范围无效')
+    }
+
+    const nextTotals = {
+      total: page['total'], nextOffset: jobNext,
+      activeTotal: page['activeTotal'], historyTotal: page['historyTotal'],
+    }
+    const nextMetadata = JSON.stringify({ ...job, items: [] })
+    if (metadata !== undefined && (metadata !== nextMetadata || JSON.stringify(totals) !== JSON.stringify(nextTotals))) {
+      throw new HostError('E_INVALID_RESPONSE', 'Host 返回的任务分页内容不一致')
+    }
+    snapshotId = page['snapshotId']
+    metadata = nextMetadata
+    totals = nextTotals
+    if (!combined) combined = job
+    else combined.items.push(...job.items)
+    if (itemNext === null) return { ...nextTotals, jobs: [combined] }
+    itemOffset = end
+  }
+}
+
 /** getRemoteRefs 参数（M2 P0-7）：按组件 + 仓类型定位本地仓。 */
 export interface RemoteRefsParams {
   componentId: string
@@ -1885,10 +2185,10 @@ export const api = {
     if (params.repoTypes && params.repoTypes.length > 0) payload.repoTypes = params.repoTypes
     return normalizeRunBatchResult(await request<unknown>('runBatch', payload))
   },
-  /** 最近作业列表（进行中 + 历史；limit 默认 50）。 */
-  async getJobs(limit = 50): Promise<JobDto[]> {
-    return normalizeJobs(await request<unknown>('getJobs', { limit })).jobs
+  async getJobs(limit = 50, offset = 0, segment?: 'active' | 'history'): Promise<JobsDto> {
+    return normalizeJobs(await request<unknown>('getJobs', { limit, offset, segment }))
   },
+  getJobsWithItemPages,
   async getJob(jobId: string): Promise<JobDto> {
     const job = normalizeJob(await request<unknown>('getJob', { jobId }))
     if (!job) throw new HostError('E_INVALID_RESPONSE', 'getJob 响应无法识别（缺少 jobId/state）')
@@ -1904,9 +2204,67 @@ export const api = {
     if (!hasJobShape) return null
     return normalizeJob(record)
   },
-  /** 仅重试失败/取消项；返回新 jobId 与计数。 */
-  async retryFailed(jobId: string): Promise<RunBatchResultDto> {
-    return normalizeRunBatchResult(await request<unknown>('retryFailed', { jobId }))
+  /** 仅重试失败/取消/中断项；结果未知时须先人工核对并确认。 */
+  async retryFailed(jobId: string, confirmUnknown = false): Promise<RunBatchResultDto> {
+    const params: { jobId: string; confirmUnknown?: boolean } = { jobId }
+    if (confirmUnknown) params.confirmUnknown = true
+    return normalizeRunBatchResult(await request<unknown>('retryFailed', params))
+  },
+  async getNotifications(limit = 100, offset = 0): Promise<NotificationPageDto> {
+    return normalizeNotificationPage(await request<unknown>('getNotifications', { limit, offset }))
+  },
+  async markNotificationRead(id?: number): Promise<void> {
+    await request('markNotificationRead', id === undefined ? {} : { id })
+  },
+  async clearNotifications(): Promise<void> {
+    await request('clearNotifications', {})
+  },
+  async getBackupReviews(limit = 50, offset = 0): Promise<BackupReviewPageDto> {
+    const page = normalizeBackupReviewPage(await request<unknown>('getBackupReviews', { limit, offset }))
+    const end = offset + page.items.length
+    if (page.items.length > limit || (page.items.length > 0 && end > page.total)
+      || (page.nextOffset !== null && (page.nextOffset !== end || page.nextOffset >= page.total))
+      || (page.nextOffset === null && end < page.total)) {
+      throw new HostError('E_INVALID_RESPONSE', 'Host 返回的备份核对分页范围无效')
+    }
+    return page
+  },
+  async confirmBackupReview(id: string): Promise<void> {
+    const result = asRecord(parseMaybeJson(await request<unknown>('confirmBackupReview', { id, confirm: true })))
+    if (!result || prop(result, 'reviewed') !== true)
+      throw new HostError('E_INVALID_RESPONSE', 'Host 未确认备份核对结果')
+  },
+  async beginPullReview(params: { componentIds: string[]; repoTypes?: string[] }): Promise<string> {
+    const result = asRecord(parseMaybeJson(await request<unknown>('beginPullReview', params)))
+    const id = result && readString(result, 'reviewId')
+    if (!id) throw new HostError('E_INVALID_RESPONSE', 'Host 未返回 PULL 预检编号')
+    return id
+  },
+  async getPullReview(reviewId: string, offset: number, limit = 50): Promise<PullReviewPageDto> {
+    const page = normalizePullReviewPage(await request<unknown>('getPullReview', { reviewId, offset, limit }))
+    const end = offset + page.items.length
+    if (page.items.length > limit || (page.items.length > 0 && end > page.total)
+      || (page.nextOffset !== null && (page.nextOffset !== end || page.nextOffset >= page.total))
+      || (page.status === 'READY' && page.nextOffset === null && end < page.total)) {
+      throw new HostError('E_INVALID_RESPONSE', 'Host 返回的 PULL 预检分页未正确推进')
+    }
+    return page
+  },
+  async setPullReviewChoices(reviewId: string, decisions: PullReviewDecision[]): Promise<void> {
+    const result = asRecord(parseMaybeJson(await request<unknown>('setPullReviewChoices', { reviewId, decisions })))
+    if (!result || prop(result, 'saved') !== true)
+      throw new HostError('E_INVALID_RESPONSE', 'Host 未确认 PULL 策略选择')
+  },
+  async executePullReview(reviewId: string): Promise<RunBatchResultDto> {
+    const result = asRecord(parseMaybeJson(await request<unknown>('executePullReview', { reviewId })))
+    if (!result || prop(result, 'accepted') !== true || !readString(result, 'jobId'))
+      throw new HostError('E_INVALID_RESPONSE', 'Host 未确认 PULL 作业已受理')
+    return normalizeRunBatchResult(result)
+  },
+  async cancelPullReview(reviewId: string): Promise<void> {
+    const result = asRecord(parseMaybeJson(await request<unknown>('cancelPullReview', { reviewId })))
+    if (!result || prop(result, 'canceled') !== true)
+      throw new HostError('E_INVALID_RESPONSE', 'Host 未确认停止 PULL 预检')
   },
   // ── M2b-2 操作审计（Host operation_log；只读查询/导出，绝不伪造审计行） ──
   /** 分页查询操作审计（契约 `{limit?,offset?,from?,to?,action?,componentId?,result?}` → `{items,total}`）。 */
@@ -1948,8 +2306,8 @@ export const api = {
   async getConfig(): Promise<{ workspaceRoot: string | null; giteaBaseUrl: string | null; giteaOrg: string | null; allowInsecureHttp: boolean; hasToken: boolean; configPath: string; loadError: string | null }> {
     return (await request<unknown>('getConfig', {})) as { workspaceRoot: string | null; giteaBaseUrl: string | null; giteaOrg: string | null; allowInsecureHttp: boolean; hasToken: boolean; configPath: string; loadError: string | null }
   },
-  async saveConfig(input: { workspaceRoot: string; giteaBaseUrl?: string; giteaOrg?: string; token?: string; clearToken?: boolean; allowInsecureHttp?: boolean }): Promise<{ saved: boolean; restartRequired: boolean; configPath: string }> {
-    return (await request<unknown>('saveConfig', input)) as { saved: boolean; restartRequired: boolean; configPath: string }
+  async saveConfig(input: { workspaceRoot: string; giteaBaseUrl?: string; giteaOrg?: string; token?: string; clearToken?: boolean; allowInsecureHttp?: boolean }): Promise<{ saved: boolean; restartRequired: boolean; restarting: boolean; configPath: string }> {
+    return (await request<unknown>('saveConfig', input)) as { saved: boolean; restartRequired: boolean; restarting: boolean; configPath: string }
   },
   async testGitea(input: { giteaBaseUrl?: string; giteaOrg?: string; token?: string; allowInsecureHttp?: boolean }): Promise<{ reachable: boolean; repoCount: number; baseUrl: string; org: string }> {
     return (await request<unknown>('testGitea', input)) as { reachable: boolean; repoCount: number; baseUrl: string; org: string }
@@ -1957,8 +2315,8 @@ export const api = {
   async restartApp(): Promise<{ restarting: boolean }> {
     return (await request<unknown>('restartApp', {})) as { restarting: boolean }
   },
-  async undoCreate(jobId: string): Promise<unknown> {
-    return await request<unknown>('undoCreate', { jobId })
+  async undoCreate(jobId: string): Promise<RunBatchResultDto> {
+    return normalizeRunBatchResult(await request<unknown>('undoCreate', { jobId }))
   },
   async getDeletePending(): Promise<{ items: Array<{ componentId: string; repoType: string; repoName: string; errorCode: string; createdAt: string }> }> {
     return (await request<unknown>('getDeletePending', {})) as { items: Array<{ componentId: string; repoType: string; repoName: string; errorCode: string; createdAt: string }> }

@@ -64,7 +64,7 @@ public sealed record OperationLogQueryResult(IReadOnlyList<OperationLogRecord> R
 /// <summary>
 /// M2b-2 SQLite 审计库（<c>%LOCALAPPDATA%\MbdGitTool\db\mbd.db</c>）：
 /// <para>连接参数：<c>journal_mode=WAL; synchronous=NORMAL; busy_timeout=5000; foreign_keys=ON</c>；
-/// 启动建表/迁移由 <c>PRAGMA user_version</c> 判定（当前 schema=1）；启动 <c>PRAGMA quick_check</c>，
+/// 启动建表/迁移由 <c>PRAGMA user_version</c> 判定；启动 <c>PRAGMA quick_check</c>，
 /// 损坏时把旧库重命名（<c>.corrupt-&lt;UTC stamp&gt;</c>）后建新库（SRS §8.2；DB 可整库重建）。</para>
 /// <para><b>旁路能力</b>：任何初始化/写入/查询失败都只告警并降级（JSONL 审计仍生效），绝不影响动作本身。
 /// 写入只含元数据，绝不写 PAT/token/命令 output。</para>
@@ -75,7 +75,7 @@ public sealed class AuditDatabase
     public const string DatabaseFileName = "mbd.db";
 
     /// <summary>当前 schema 版本（<c>PRAGMA user_version</c>）。</summary>
-    public const int SchemaVersion = 2;
+    public const int SchemaVersion = 4;
 
     /// <summary>默认库目录：<c>%LOCALAPPDATA%\MbdGitTool\db</c>。</summary>
     public static string DefaultDirectory => Path.Combine(
@@ -104,6 +104,22 @@ public sealed class AuditDatabase
             is_deleted   INTEGER NOT NULL DEFAULT 0,
             updated_at   TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS notification (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            type       TEXT NOT NULL,
+            level      TEXT NOT NULL CHECK (level IN ('info', 'warn', 'err')),
+            title      TEXT NOT NULL,
+            detail     TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            is_read    INTEGER NOT NULL DEFAULT 0 CHECK (is_read IN (0, 1)),
+            dedup_key  TEXT NULL UNIQUE
+        );
+        CREATE INDEX IF NOT EXISTS idx_notification_unread_id ON notification(is_read, id DESC);
+        CREATE TABLE IF NOT EXISTS notification_seen (
+            event_key TEXT NOT NULL PRIMARY KEY
+        );
+        INSERT OR IGNORE INTO notification_seen(event_key)
+            SELECT dedup_key FROM notification WHERE dedup_key IS NOT NULL;
         """;
 
 
@@ -168,8 +184,8 @@ public sealed class AuditDatabase
     /// <summary>
     /// 初始化：建目录 → 打开连接（WAL/quick_check）→ 建表/迁移（user_version）→ 记录 sqlite_version。
     /// 永不抛异常；失败返回 false 并告警（审计旁路）。
-    /// <para>损坏库（SQLite 无法读取/quick_check 失败）会把旧库重命名隔离后重建一次；
-    /// 高版本 user_version（新程序写的库）不隔离、只禁用写入，避免降级损坏数据。</para>
+    /// <para>确认损坏的库（SQLite 报告损坏/非数据库或 quick_check 失败）会重命名隔离后重建一次；
+    /// 其他 SQLite 错误及高版本 user_version 不隔离，避免将暂时不可用的库误判为损坏。</para>
     /// </summary>
     public bool Initialize()
     {
@@ -195,6 +211,14 @@ public sealed class AuditDatabase
             }
 
             return false;
+        }
+    }
+
+    internal bool TryInitializeWithoutQuarantine()
+    {
+        lock (_sync)
+        {
+            return _available || TryInitializeCore() == InitResult.Ok;
         }
     }
 
@@ -237,8 +261,10 @@ public sealed class AuditDatabase
         {
             _available = false;
             // 只记录异常类型：库路径含用户目录，不输出内容。
-            HostLog.Warn($"审计库读取失败（{ex.GetType().Name}）：{FilePath}；尝试隔离重建");
-            return InitResult.Corrupt;
+            HostLog.Warn($"审计库读取失败（sqlite={ex.SqliteErrorCode}）：{FilePath}");
+            return ex.SqliteErrorCode is 11 or 26 // SQLITE_CORRUPT / SQLITE_NOTADB
+                ? InitResult.Corrupt
+                : InitResult.Failed;
         }
         catch (Exception ex) when (ex is IOException
             or UnauthorizedAccessException
@@ -252,7 +278,7 @@ public sealed class AuditDatabase
         }
     }
 
-    /// <summary>追加 1 行审计（失败仅告警并返回 false，不影响动作）。</summary>
+    /// <summary>追加审计；未知结果的恢复审计按 journal ID 幂等写入。失败告警并返回 false。</summary>
     public bool Insert(OperationLogEntry entry)
     {
         ArgumentNullException.ThrowIfNull(entry);
@@ -269,9 +295,13 @@ public sealed class AuditDatabase
                 INSERT INTO operation_log
                     (ts, actor, action, component_id, repo_type, target_json, before_json, after_json,
                      result, error_code, request_id, job_id, job_item_id, backup_ref)
-                VALUES
-                    ($ts, $actor, $action, $componentId, $repoType, $targetJson, $beforeJson, $afterJson,
-                     $result, $errorCode, $requestId, $jobId, $jobItemId, $backupRef);
+                SELECT
+                    $ts, $actor, $action, $componentId, $repoType, $targetJson, $beforeJson, $afterJson,
+                    $result, $errorCode, $requestId, $jobId, $jobItemId, $backupRef
+                WHERE $dedupeRecovery = 0 OR NOT EXISTS (
+                    SELECT 1 FROM operation_log
+                    WHERE action = $action AND result = $result AND request_id = $requestId
+                );
                 """;
             command.Parameters.AddWithValue("$ts", entry.Ts);
             command.Parameters.AddWithValue("$actor", (object?)entry.Actor ?? DBNull.Value);
@@ -287,6 +317,10 @@ public sealed class AuditDatabase
             command.Parameters.AddWithValue("$jobId", (object?)entry.JobId ?? DBNull.Value);
             command.Parameters.AddWithValue("$jobItemId", (object?)entry.JobItemId ?? DBNull.Value);
             command.Parameters.AddWithValue("$backupRef", (object?)entry.BackupRef ?? DBNull.Value);
+            command.Parameters.AddWithValue("$dedupeRecovery",
+                entry.Action == JournalReconciler.ReconcileAction
+                && entry.Result == JournalReconciler.UnknownApplied
+                && !string.IsNullOrWhiteSpace(entry.RequestId) ? 1 : 0);
             command.ExecuteNonQuery();
             return true;
         }
@@ -498,9 +532,39 @@ public sealed class AuditDatabase
         }
     }
 
+    internal IReadOnlyCollection<string>? QueryReconcileAuditIds()
+    {
+        if (!_available) return null;
+        try
+        {
+            using var connection = OpenConnection();
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT DISTINCT request_id FROM operation_log
+                WHERE action = $action AND result = $result AND request_id IS NOT NULL;
+                """;
+            command.Parameters.AddWithValue("$action", JournalReconciler.ReconcileAction);
+            command.Parameters.AddWithValue("$result", JournalReconciler.UnknownApplied);
+            using var reader = command.ExecuteReader();
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            while (reader.Read())
+            {
+                var id = reader.GetString(0);
+                if (!string.IsNullOrWhiteSpace(id)) ids.Add(id);
+            }
+            return ids;
+        }
+        catch (Exception ex) when (ex is SqliteException or InvalidOperationException
+            or IOException or FormatException or OverflowException)
+        {
+            HostLog.Warn($"恢复审计库读取失败（{ex.GetType().Name}）");
+            return null;
+        }
+    }
+
     /// <summary>
     /// 稳定键（FR-OP-09 / ADR D-026 P1-4）：<c>requestId + jobItemId + ts + action</c>。
-    /// 回填只按该键去重，避免重启/重复补偿产生重复审计行。
+    /// 普通审计回填按该键去重；未知结果的恢复审计还按 journal ID 去重。
     /// </summary>
     public static string BuildStableKey(string? requestId, string? jobItemId, string? ts, string? action) =>
         (requestId ?? "\u0001NULL") + "\u001F"
@@ -567,7 +631,7 @@ public sealed class AuditDatabase
 
     // ------------------------------------------------------------------ internals
 
-    private SqliteConnection OpenConnection(bool setJournalMode = false)
+    internal SqliteConnection OpenConnection(bool setJournalMode = false)
     {
         var connection = new SqliteConnection(_connectionString);
         try
@@ -634,7 +698,7 @@ public sealed class AuditDatabase
             return true;
         }
 
-        // version < 2：建 operation_log + baseline_snapshot + component_management（IF NOT EXISTS，兼容 v1）。
+        // 对旧版本事务性补齐缺失的表和索引，不删除已有记录。
         using var transaction = connection.BeginTransaction();
         using (var createTable = connection.CreateCommand())
         {

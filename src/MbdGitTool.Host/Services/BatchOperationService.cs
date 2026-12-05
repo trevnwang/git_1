@@ -3,9 +3,11 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 using MbdGitTool.Core.Contracts;
 using MbdGitTool.Core.Domain;
 using MbdGitTool.Core.Security;
@@ -85,9 +87,10 @@ public sealed partial class BatchOperationService
     /// <para><b>逐仓预检</b>（只读，不做任何写）：本地仓/分支/upstream/状态矩阵（仅 BEHIND/DIRTY/SYNCED 允许；
     /// DIVERGED 默认阻断，需 <c>args.confirmText==componentId</c> 强确认；AHEAD/UNMERGED/IN_PROGRESS/INVALID/
     /// MISSING/EMPTY/DETACHED/NO_UPSTREAM/UNKNOWN 拒绝）；</para>
-    /// <para><b>执行顺序</b>：CAS（快照 HEAD vs 磁盘 HEAD）→ <c>fetch --prune</c> → 远端分支存在 → fetch 后 HEAD
-    /// 未变（外部改动零写拒绝）→ 备份 <c>refs/backup/sync/&lt;stamp&gt;/&lt;branch&gt;/&lt;repoType&gt;</c> → dirty 时 <c>stash -u</c> →
-    /// <c>reset --hard origin/&lt;branch&gt;</c>；任一步失败即停止且不 reset。备份 ref 创建失败 = item FAILED。</para>
+    /// <para><b>执行顺序</b>：CAS（快照 HEAD/分支 vs 磁盘）→ <c>fetch --prune</c> → 确认同名分支本次成功 fetch →
+    /// 按新提交重验分支关系及强确认 → 备份 <c>refs/backup/sync/&lt;stamp&gt;/&lt;branch&gt;/&lt;repoType&gt;</c> →
+    /// dirty 时 <c>stash -u</c> → 再次核对本地 HEAD/分支并 <c>reset --hard</c> 至本次 fetch 的提交；
+    /// 任一步失败即停止且不 reset。备份 ref 创建失败 = item FAILED。</para>
     /// </summary>
     public async Task<BatchItemResult> SyncAsync(
         RepoRef? repo,
@@ -116,6 +119,12 @@ public sealed partial class BatchOperationService
         if (pathFailure is not null)
         {
             return Failed(BridgeErrorCodes.PathOutsideRoot, pathFailure);
+        }
+
+        if (arguments.DryRun)
+        {
+            return await PreviewAsync("SYNC", repo, componentId, repoType, arguments, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         // 1) 状态矩阵预检（§7.6 SYNC 强覆盖列；矩阵是单源，不另写第二套）。
@@ -164,6 +173,12 @@ public sealed partial class BatchOperationService
                 "快照 HEAD 与仓库当前 HEAD 不一致（执行前存在外部改动）；已拒绝 SYNC，工作区未改动");
         }
 
+        var branchFailure = await CheckSyncBranchAsync(localPath, branch, cancellationToken).ConfigureAwait(false);
+        if (branchFailure is not null)
+        {
+            return branchFailure;
+        }
+
         // 3) 网络凭据作用域校验（fail-closed：不匹配/配置非法时不启动网络 git）。
         var (credentialFailure, credentialEnvironment) =
             await _actions.PrepareCredentialEnvironmentAsync(localPath, "SYNC", cancellationToken)
@@ -181,7 +196,7 @@ public sealed partial class BatchOperationService
             .ConfigureAwait(false);
         if (!fetch.Success)
         {
-            return MapGitFailure("SYNC", fetch, cancellationToken);
+            return MapGitFailure("SYNC fetch", fetch, cancellationToken);
         }
 
         // 5) 远端同名分支必须存在（禁止 reset 到不存在的 ref）。
@@ -189,15 +204,61 @@ public sealed partial class BatchOperationService
         var verify = await _git
             .RunAsync(localPath, new[] { "rev-parse", "--verify", "--quiet", remoteRef }, cancellationToken)
             .ConfigureAwait(false);
-        if (!verify.Success || verify.TrimmedStdout.Length == 0)
+        if (verify.TimedOut || verify.Canceled)
         {
-            return Failed(
-                BridgeErrorCodes.RefNotFound,
-                $"远端不存在分支 origin/{branch}（本地独有分支，拒绝覆盖），已拒绝 reset");
+            return MapGitFailure("SYNC 远端引用检查", verify, cancellationToken);
         }
 
-        // 6) 外部改动 CAS：fetch 不应改 HEAD；若 HEAD 已变，在写备份 ref 之前拒绝（零写）。
-        var afterFetchHead = await ReadHeadAsync(localPath, cancellationToken).ConfigureAwait(false);
+        if (!verify.Success || verify.TrimmedStdout.Length == 0)
+        {
+            var remoteBranch = await _git
+                .RunAsync(
+                    localPath,
+                    new[] { "ls-remote", "--exit-code", "--heads", "origin", "refs/heads/" + branch },
+                    cancellationToken,
+                    NetworkTimeout,
+                    credentialEnvironment)
+                .ConfigureAwait(false);
+            if (remoteBranch.ExitCode == 2 && !remoteBranch.TimedOut && !remoteBranch.Canceled)
+            {
+                return Failed(
+                    BridgeErrorCodes.RefNotFound,
+                    $"远端不存在分支 origin/{branch}（本地独有分支，拒绝覆盖），已拒绝 reset");
+            }
+
+            if (!remoteBranch.Success)
+            {
+                return MapGitFailure("SYNC fetch 后远端分支检查", remoteBranch, cancellationToken);
+            }
+        }
+
+        // 默认 fetch 的 refspec 可能排除当前分支，必须单独 fetch 同名分支才能信任其引用。
+        var (targetFailure, fetchedHead, _) = await _actions.FetchBranchHeadAsync(
+            _git, localPath, branch, credentialEnvironment, cancellationToken, remoteRef).ConfigureAwait(false);
+        if (targetFailure is not null)
+            return Failed(targetFailure.Error!.Code, targetFailure.Error.Message);
+        if (fetchedHead is null)
+            return Failed(BridgeErrorCodes.GitFailed, "无法确认本次 fetch 的分支提交，已拒绝 reset");
+        var updatedRef = await _git
+            .RunAsync(localPath, new[] { "rev-parse", "--verify", "--quiet", remoteRef + "^{commit}" }, cancellationToken)
+            .ConfigureAwait(false);
+        if (updatedRef.TimedOut || updatedRef.Canceled)
+        {
+            return MapGitFailure("SYNC 远端引用重验", updatedRef, cancellationToken);
+        }
+
+        if (!updatedRef.Success || !string.Equals(updatedRef.TrimmedStdout, fetchedHead, StringComparison.OrdinalIgnoreCase))
+        {
+            return Failed(BridgeErrorCodes.ConcurrentChange, "fetch 后远端跟踪引用与本次获取的提交不一致，已拒绝 reset");
+        }
+
+        // 6) 外部改动 CAS：fetch 不应改 HEAD 或当前分支。
+        var (afterFetchHead, afterFetchHeadResult) = await ReadHeadWithResultAsync(localPath, cancellationToken).ConfigureAwait(false);
+        if (afterFetchHeadResult.TimedOut || afterFetchHeadResult.Canceled)
+        {
+            return MapGitFailure("SYNC HEAD 重验", afterFetchHeadResult, cancellationToken);
+        }
+
         if (!string.Equals(preHead, afterFetchHead, StringComparison.Ordinal))
         {
             return Failed(
@@ -205,7 +266,32 @@ public sealed partial class BatchOperationService
                 "执行期间 HEAD 被外部改动（fetch 前后 HEAD 不一致）；已拒绝 SYNC 且未写备份 ref");
         }
 
-        // 7) 备份 ref 必须先成功（backup 失败 → item FAILED，绝不 reset）。
+        branchFailure = await CheckSyncBranchAsync(localPath, branch, cancellationToken).ConfigureAwait(false);
+        if (branchFailure is not null)
+        {
+            return branchFailure;
+        }
+
+        var gitDirectoryResult = await _git
+            .RunAsync(localPath, new[] { "rev-parse", "--absolute-git-dir" }, cancellationToken)
+            .ConfigureAwait(false);
+        if (!gitDirectoryResult.Success)
+        {
+            return MapGitFailure("SYNC 仓库状态重验", gitDirectoryResult, cancellationToken);
+        }
+
+        var gitDirectory = PathPolicy.TryCanonicalize(gitDirectoryResult.TrimmedStdout);
+        if (gitDirectory is null || !Directory.Exists(gitDirectory))
+        {
+            return Failed(BridgeErrorCodes.GitFailed, "无法确认 Git 目录，已拒绝 reset");
+        }
+
+        var worktreeFailure = await CheckSyncWorktreeStateAsync(localPath, gitDirectory, cancellationToken).ConfigureAwait(false);
+        if (worktreeFailure is not null)
+        {
+            return worktreeFailure;
+        }
+
         preHead = afterFetchHead;
         if (preHead is null)
         {
@@ -214,6 +300,43 @@ public sealed partial class BatchOperationService
                 "仓库无 HEAD（空仓），无法创建备份 ref；已拒绝 reset");
         }
 
+        var relation = await _git
+            .RunAsync(localPath, new[] { "rev-list", "--left-right", "--count", preHead + "..." + fetchedHead }, cancellationToken)
+            .ConfigureAwait(false);
+        if (!relation.Success)
+        {
+            return MapGitFailure("SYNC fetch 后状态重验", relation, cancellationToken);
+        }
+
+        var counts = relation.TrimmedStdout.Split(
+            new[] { '\t', ' ', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        if (counts.Length != 2
+            || !int.TryParse(counts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var ahead)
+            || !int.TryParse(counts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var behind))
+        {
+            return Failed(BridgeErrorCodes.GitFailed, "无法确认 fetch 后的分支关系，已拒绝 reset");
+        }
+
+        var fetchedState = ahead > 0
+            ? behind > 0 ? RepoStateDiverged : "AHEAD"
+            : behind > 0 ? "BEHIND" : "SYNCED";
+        if (!SyncMatrixAllowed(fetchedState, out var fetchedBlockedReason))
+        {
+            return Skip(BridgeErrorCodes.ActionNotAllowed, $"fetch 后状态 {fetchedState} 不允许 SYNC：{fetchedBlockedReason}");
+        }
+
+        if (fetchedState == RepoStateDiverged && !MatchesTypedConfirm(arguments.ConfirmText, componentId))
+        {
+            return Skip(
+                BridgeErrorCodes.ConfirmRequired,
+                $"fetch 后状态为 DIVERGED，将丢弃本地未推送提交；请在确认框输入组件 ID「{componentId.Trim()}」后重试");
+        }
+
+        var ignoredFailure = await CheckSyncIgnoredFilesAsync(localPath, preHead, fetchedHead, cancellationToken)
+            .ConfigureAwait(false);
+        if (ignoredFailure is not null) return ignoredFailure;
+
+        // 7) 备份 ref 必须先成功（backup 失败 → item FAILED，绝不 reset）。
         // M2b-2b（ADR D-026 P1-2）：ref 携带分支身份
         // refs/backup/sync/<UTC yyyyMMddHHmmss>/<branch-encoded>/<TYPE>（分支安全编码；空/非法 → DETACHED）。
         var stamp = DateTime.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
@@ -257,6 +380,12 @@ public sealed partial class BatchOperationService
                     + "未确认不删除任何文件");
             }
 
+            worktreeFailure = await CheckSyncWorktreeStateAsync(localPath, gitDirectory, cancellationToken).ConfigureAwait(false);
+            if (worktreeFailure is not null)
+            {
+                return worktreeFailure with { PreHead = preHead, BackupRef = backupRef };
+            }
+
             var clean = await _git
                 .RunAsync(localPath, new[] { "clean", "-fd" }, cancellationToken, WriteTimeout)
                 .ConfigureAwait(false);
@@ -289,9 +418,62 @@ public sealed partial class BatchOperationService
             stashRef = "stash@{0}";
         }
 
-        // 9) reset --hard（不使用 git pull；禁止隐式 merge）。
+        // 9) reset 前再次校验仓库状态、工作区、分支与 HEAD，并固定使用已验证的 fetch 提交。
+        worktreeFailure = await CheckSyncWorktreeStateAsync(localPath, gitDirectory, cancellationToken).ConfigureAwait(false);
+        if (worktreeFailure is not null)
+        {
+            return worktreeFailure with { PreHead = preHead, BackupRef = backupRef };
+        }
+
+        var beforeResetStatus = await _git
+            .RunAsync(localPath, new[] { "status", "--porcelain" }, cancellationToken)
+            .ConfigureAwait(false);
+        if (!beforeResetStatus.Success)
+        {
+            return MapGitFailure("SYNC reset 前工作区重验", beforeResetStatus, cancellationToken)
+                with { PreHead = preHead, BackupRef = backupRef };
+        }
+
+        if (!string.IsNullOrWhiteSpace(beforeResetStatus.Stdout))
+        {
+            return new BatchItemResult(
+                JobItemStates.Failed,
+                BridgeErrorCodes.ConcurrentChange,
+                "reset 前工作区出现新的改动；已拒绝 SYNC，备份 ref 和 stash 保留",
+                PreHead: preHead,
+                BackupRef: backupRef);
+        }
+
+        branchFailure = await CheckSyncBranchAsync(localPath, branch, cancellationToken).ConfigureAwait(false);
+        if (branchFailure is not null)
+        {
+            return branchFailure with { PreHead = preHead, BackupRef = backupRef };
+        }
+
+        var (beforeResetHead, beforeResetHeadResult) = await ReadHeadWithResultAsync(localPath, cancellationToken).ConfigureAwait(false);
+        if (beforeResetHeadResult.TimedOut || beforeResetHeadResult.Canceled)
+        {
+            return MapGitFailure("SYNC reset 前 HEAD 重验", beforeResetHeadResult, cancellationToken)
+                with { PreHead = preHead, BackupRef = backupRef };
+        }
+
+        if (!string.Equals(preHead, beforeResetHead, StringComparison.Ordinal))
+        {
+            return new BatchItemResult(
+                JobItemStates.Failed,
+                BridgeErrorCodes.ConcurrentChange,
+                "reset 前 HEAD 被外部改动；已拒绝 SYNC，备份 ref 保留",
+                PreHead: preHead,
+                BackupRef: backupRef);
+        }
+
+        ignoredFailure = await CheckSyncIgnoredFilesAsync(localPath, preHead, fetchedHead, cancellationToken)
+            .ConfigureAwait(false);
+        if (ignoredFailure is not null)
+            return ignoredFailure with { PreHead = preHead, BackupRef = backupRef };
+
         var reset = await _git
-            .RunAsync(localPath, new[] { "reset", "--hard", "origin/" + branch }, cancellationToken, WriteTimeout)
+            .RunAsync(localPath, new[] { "reset", "--hard", fetchedHead }, cancellationToken, WriteTimeout)
             .ConfigureAwait(false);
         if (!reset.Success)
         {
@@ -304,6 +486,58 @@ public sealed partial class BatchOperationService
             + (cleanNote ?? string.Empty);
         HostLog.Info($"job SYNC {repo.ComponentId}/{RepoTypeOf(repo, repoType)} ok=true backup={backupRef}");
         return new BatchItemResult(JobItemStates.Ok, null, message, preHead, postHead, backupRef);
+    }
+
+    private async Task<BatchItemResult?> CheckSyncIgnoredFilesAsync(
+        string localPath, string localHead, string remoteHead, CancellationToken cancellationToken)
+    {
+        var (failure, overlap) = await GitIgnoredFileGuard.CheckAsync(_git, localPath, new[]
+        {
+            new[] { "diff", "--name-only", "--no-renames", "-z", localHead, remoteHead, "--" }
+        }, cancellationToken).ConfigureAwait(false);
+        if (failure is not null) return MapGitFailure("SYNC 文件保护", failure, cancellationToken);
+        return overlap
+            ? Failed(BridgeErrorCodes.WorktreeOverwrite,
+                "SYNC 可能覆盖本地被 Git 忽略的文件，已拒绝 reset；请先安全移走相关文件（已有备份或 stash 会保留）")
+            : null;
+    }
+
+    private async Task<BatchItemResult?> CheckSyncBranchAsync(
+        string localPath, string expectedBranch, CancellationToken cancellationToken)
+    {
+        var current = await _git
+            .RunAsync(localPath, new[] { "symbolic-ref", "--quiet", "HEAD" }, cancellationToken)
+            .ConfigureAwait(false);
+        if (current.TimedOut || current.Canceled)
+        {
+            return MapGitFailure("SYNC 分支重验", current, cancellationToken);
+        }
+
+        return current.Success
+            && string.Equals(current.TrimmedStdout, "refs/heads/" + expectedBranch, StringComparison.Ordinal)
+            ? null
+            : Failed(BridgeErrorCodes.ConcurrentChange, "当前分支与 SYNC 快照不一致；已拒绝 reset");
+    }
+
+    private async Task<BatchItemResult?> CheckSyncWorktreeStateAsync(
+        string localPath, string gitDirectory, CancellationToken cancellationToken)
+    {
+        if (File.Exists(Path.Combine(gitDirectory, "index.lock")) || LocalScanner.HasInProgressMarker(gitDirectory))
+        {
+            return Skip(BridgeErrorCodes.RepoBusy, "仓库存在进行中操作或外部 git 锁，已拒绝 SYNC");
+        }
+
+        var unmerged = await _git
+            .RunAsync(localPath, new[] { "ls-files", "--unmerged" }, cancellationToken)
+            .ConfigureAwait(false);
+        if (!unmerged.Success)
+        {
+            return MapGitFailure("SYNC 冲突状态重验", unmerged, cancellationToken);
+        }
+
+        return unmerged.Stdout.Length == 0
+            ? null
+            : Skip(BridgeErrorCodes.ActionNotAllowed, "仓库存在未解决的合并冲突（UNMERGED），已拒绝 SYNC");
     }
 
     // ---------------------------------------------------------------- CLONE
@@ -418,7 +652,11 @@ public sealed partial class BatchOperationService
             return MapGitFailure("CLONE", clone, cancellationToken);
         }
 
-        var postHead = await ReadHeadAsync(targetPath, cancellationToken).ConfigureAwait(false);
+        var (postHead, headResult) = await ReadHeadWithResultAsync(targetPath, cancellationToken).ConfigureAwait(false);
+        if (headResult.TimedOut)
+            return Failed(BridgeErrorCodes.Timeout, $"CLONE 已执行，但读取 HEAD 超时；请先核对 {targetPath}");
+        if (headResult.Canceled)
+            return new BatchItemResult(JobItemStates.Canceled, null, $"CLONE 已执行，但读取 HEAD 已取消；请先核对 {targetPath}");
         HostLog.Info($"job CLONE {componentId}/{repoType} ok=true path={repoName}");
         return new BatchItemResult(
             JobItemStates.Ok,
@@ -472,59 +710,79 @@ public sealed partial class BatchOperationService
         var stamp = DateTime.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
         var backupDir = Path.Combine(_paths.Root, TrashDirectoryName, stamp, repoName + ".repair-backup");
         var moved = new List<(string Source, string Target)>();
+        var moveCompleted = false;
+        GitResult? failedGit = null;
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             Directory.CreateDirectory(backupDir);
             foreach (var file in Directory.EnumerateFiles(path))
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var target = Path.Combine(backupDir, Path.GetFileName(file));
                 File.Move(file, target);
                 moved.Add((file, target));
             }
             foreach (var dir in Directory.EnumerateDirectories(path))
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var target = Path.Combine(backupDir, Path.GetFileName(dir));
                 MoveDirectory(dir, target);
                 moved.Add((dir, target));
             }
+            moveCompleted = true;
 
             var urlFailure = PrepareCloneUrl(repoName, out var url, out var environment);
             if (urlFailure is not null) throw new InvalidOperationException(urlFailure.Message);
 
             var init = await _git.RunAsync(path, new[] { "init", "-q" }, cancellationToken, WriteTimeout).ConfigureAwait(false);
-            if (!init.Success) throw new InvalidOperationException("git init 失败");
+            if (!init.Success) { failedGit = init; throw new InvalidOperationException("git init 失败"); }
             var remote = await _git.RunAsync(path, new[] { "remote", "add", "origin", url }, cancellationToken, WriteTimeout).ConfigureAwait(false);
-            if (!remote.Success) throw new InvalidOperationException("设置 origin 失败");
+            if (!remote.Success) { failedGit = remote; throw new InvalidOperationException("设置 origin 失败"); }
             var fetch = await _git.RunAsync(path, new[] { "fetch", "origin" }, cancellationToken, NetworkTimeout, environment).ConfigureAwait(false);
-            if (!fetch.Success) throw new InvalidOperationException("fetch 失败");
+            if (!fetch.Success) { failedGit = fetch; throw new InvalidOperationException("fetch 失败"); }
             var branch = string.IsNullOrWhiteSpace(repo?.Repo.Branch) ? "main" : repo!.Repo.Branch!;
             var checkout = await _git.RunAsync(path, new[] { "checkout", "-q", "-B", branch, "origin/" + branch }, cancellationToken, WriteTimeout).ConfigureAwait(false);
-            if (!checkout.Success) throw new InvalidOperationException("checkout 失败");
+            if (!checkout.Success) { failedGit = checkout; throw new InvalidOperationException("checkout 失败"); }
 
-            var head = await ReadHeadAsync(path, cancellationToken).ConfigureAwait(false);
+            var (head, headResult) = await ReadHeadWithResultAsync(path, cancellationToken).ConfigureAwait(false);
+            if (headResult.TimedOut)
+                return Failed(BridgeErrorCodes.Timeout, $"REPAIR 已执行，但读取 HEAD 超时；备份位置：{backupDir}；请人工核对");
+            if (headResult.Canceled)
+                return new BatchItemResult(JobItemStates.Canceled, null, $"REPAIR 已执行，但读取 HEAD 已取消；备份位置：{backupDir}；请人工核对");
             return new BatchItemResult(JobItemStates.Ok, null,
-                $"REPAIR 完成：{repoName}；原内容已备份到 {TrashDirectoryName}/{stamp}/{repoName}.repair-backup（30 天）", head, head, null);
+                $"REPAIR 完成：{repoName}；原内容已备份到 {backupDir}（30 天）", head, head, null);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or OperationCanceledException or NotSupportedException or System.Security.SecurityException)
         {
+            var restored = moveCompleted;
             foreach (var (source, target) in moved)
             {
                 try
                 {
                     if (File.Exists(target)) File.Move(target, source);
-                    else if (Directory.Exists(target)) MoveDirectory(target, source);
+                    else if (Directory.Exists(target)) Directory.Move(target, source);
+                    else restored = false;
                 }
-                catch (Exception rollbackEx) when (rollbackEx is IOException or UnauthorizedAccessException)
+                catch (Exception rollbackEx) when (rollbackEx is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
                 {
+                    restored = false;
                     HostLog.Warn($"REPAIR 回滚失败（{rollbackEx.GetType().Name}）");
                 }
             }
-            return Failed(BridgeErrorCodes.RepairFailed, $"REPAIR 失败并已回滚（{ex.GetType().Name}）：{ex.Message}");
+            var canceled = ex is OperationCanceledException || failedGit?.Canceled == true;
+            var timedOut = failedGit?.TimedOut == true;
+            var message = restored
+                ? $"REPAIR 失败，原内容已移回；请检查修复过程生成的文件（{ex.GetType().Name}）：{ex.Message}"
+                : $"REPAIR 失败，原内容未能确认全部恢复；备份位置：{backupDir}；请人工检查原目录与备份（{ex.GetType().Name}）：{ex.Message}";
+            if (timedOut) message += "；git 执行超时，结果未知，请先人工核对";
+            return new BatchItemResult(canceled ? JobItemStates.Canceled : JobItemStates.Failed,
+                canceled ? null : timedOut ? BridgeErrorCodes.Timeout : BridgeErrorCodes.RepairFailed, message);
         }
         finally
         {
             try { if (Directory.Exists(backupDir) && !Directory.EnumerateFileSystemEntries(backupDir).Any()) Directory.Delete(backupDir); }
-            catch (IOException) { /* ignore */ }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { /* ignore */ }
         }
     }
 
@@ -545,38 +803,64 @@ public sealed partial class BatchOperationService
         if (path is null || !Directory.Exists(path)) return Failed(BridgeErrorCodes.PathInvalid, "RECLONE 目标不存在");
 
         var status = await _git.RunAsync(path, new[] { "status", "--porcelain", "--untracked-files=all" }, cancellationToken).ConfigureAwait(false);
+        if (status.TimedOut) return MapGitFailure("RECLONE 预检", status, cancellationToken);
         if (!status.Success || status.Stdout.Trim().Length > 0)
             return Failed(BridgeErrorCodes.DirtyWorktree, "RECLONE 前工作区必须 clean（含 untracked）");
-        var unpushed = await CountUnpushedAsync(path, cancellationToken).ConfigureAwait(false);
+        var (unpushed, unpushedResult) = await CountUnpushedWithResultAsync(path, cancellationToken).ConfigureAwait(false);
+        if (unpushedResult?.TimedOut == true) return MapGitFailure("RECLONE 预检", unpushedResult, cancellationToken);
         if (unpushed is > 0) return Failed(BridgeErrorCodes.ActionNotAllowed, "存在未推送提交，RECLONE 拒绝（先发布/备份）");
-        if (await HasStashAsync(path, cancellationToken).ConfigureAwait(false)) return Failed(BridgeErrorCodes.ActionNotAllowed, "存在 stash，RECLONE 拒绝");
+        if (unpushed is null) return Failed(BridgeErrorCodes.ActionNotAllowed, "无法确认是否存在未推送提交，RECLONE 已拒绝");
+        var stash = await _git.RunAsync(path, new[] { "rev-parse", "--verify", "--quiet", "refs/stash" }, cancellationToken).ConfigureAwait(false);
+        if (stash.TimedOut || stash.Canceled) return MapGitFailure("RECLONE 预检", stash, cancellationToken);
+        if (stash.Success && stash.TrimmedStdout.Length > 0) return Failed(BridgeErrorCodes.ActionNotAllowed, "存在 stash，RECLONE 拒绝");
+        cancellationToken.ThrowIfCancellationRequested();
 
         var repoName = RepoNameFor(repo, componentId, repoType);
         var stamp = DateTime.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
         var trash = Path.Combine(_paths.Root, TrashDirectoryName, stamp, repoName);
-        Directory.CreateDirectory(Path.GetDirectoryName(trash)!);
+        var movedOriginal = false;
+        GitResult? failedGit = null;
         try
         {
+            Directory.CreateDirectory(Path.GetDirectoryName(trash)!);
+            cancellationToken.ThrowIfCancellationRequested();
             MoveDirectory(path, trash);
+            movedOriginal = true;
             var urlFailure = PrepareCloneUrl(repoName, out var url, out var environment);
             if (urlFailure is not null) throw new InvalidOperationException(urlFailure.Message);
             var clone = await _git.RunAsync(_paths.Root, new[] { "clone", "-q", "--", url, path }, cancellationToken, NetworkTimeout, environment).ConfigureAwait(false);
-            if (!clone.Success) throw new InvalidOperationException("clone 失败");
-            var head = await ReadHeadAsync(path, cancellationToken).ConfigureAwait(false);
+            if (!clone.Success) { failedGit = clone; throw new InvalidOperationException("clone 失败"); }
+            var (head, headResult) = await ReadHeadWithResultAsync(path, cancellationToken).ConfigureAwait(false);
+            if (headResult.TimedOut)
+                return Failed(BridgeErrorCodes.Timeout, $"RECLONE 已执行，但读取 HEAD 超时；备份位置：{trash}；请人工核对");
+            if (headResult.Canceled)
+                return new BatchItemResult(JobItemStates.Canceled, null, $"RECLONE 已执行，但读取 HEAD 已取消；备份位置：{trash}；请人工核对");
             return new BatchItemResult(JobItemStates.Ok, null,
-                $"RECLONE 完成：{repoName}；原目录备份在 {TrashDirectoryName}/{stamp}/{repoName}（30 天）", head, head, null);
+                $"RECLONE 完成：{repoName}；原目录备份在 {trash}（30 天）", head, head, null);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or OperationCanceledException or NotSupportedException or System.Security.SecurityException)
         {
+            var restored = false;
             try
             {
-                if (!Directory.Exists(path) && Directory.Exists(trash)) MoveDirectory(trash, path);
+                if (movedOriginal && !Directory.Exists(path) && !File.Exists(path) && Directory.Exists(trash))
+                {
+                    Directory.Move(trash, path);
+                    restored = true;
+                }
             }
-            catch (Exception rollbackEx) when (rollbackEx is IOException or UnauthorizedAccessException)
+            catch (Exception rollbackEx) when (rollbackEx is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
             {
                 HostLog.Warn($"RECLONE 回滚失败（{rollbackEx.GetType().Name}）");
             }
-            return Failed(BridgeErrorCodes.RecloneFailed, $"RECLONE 失败并已回滚：{ex.Message}");
+            var canceled = ex is OperationCanceledException || failedGit?.Canceled == true;
+            var timedOut = failedGit?.TimedOut == true;
+            var message = restored
+                ? $"RECLONE 失败并已回滚：{ex.Message}"
+                : $"RECLONE 失败，原目录未能确认恢复；备份位置：{trash}；请人工检查原目录与备份：{ex.Message}";
+            if (timedOut) message += "；git 执行超时，结果未知，请先人工核对";
+            return new BatchItemResult(canceled ? JobItemStates.Canceled : JobItemStates.Failed,
+                canceled ? null : timedOut ? BridgeErrorCodes.Timeout : BridgeErrorCodes.RecloneFailed, message);
         }
     }
 
@@ -803,7 +1087,8 @@ public sealed partial class BatchOperationService
         string componentId,
         string repoType,
         StoredJobArguments arguments,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool offline = false)
     {
         var notes = new List<string>();
         var repoName = RepoNameFor(repo, componentId, repoType);
@@ -968,7 +1253,7 @@ public sealed partial class BatchOperationService
 
             default:
             {
-                var availability = _actions.GetAvailability(repo).FirstOrDefault(entry => entry.Action == kind);
+                var availability = _actions.GetAvailability(repo, offline).FirstOrDefault(entry => entry.Action == kind);
                 if (availability is null || !availability.MatrixAllowed)
                 {
                     return PreviewResult(
@@ -1185,6 +1470,79 @@ public sealed partial class BatchOperationService
 
     // ---------------------------------------------------------------- CREATE / TAG
 
+    internal async Task<(BatchItemResult? Failure, string? Warning)> PrepareSafeLocalWriteAsync(
+        RepoRef? repo,
+        string repoType,
+        string kind,
+        bool offline,
+        bool checkUpstream,
+        CancellationToken cancellationToken)
+    {
+        var local = ResolveLocalRepo(repo, repoType, kind);
+        if (local.Result is not null) return (local.Result, null);
+        var path = local.Path!;
+        var safety = await _actions.CheckLocalOperationSafetyAsync(path, cancellationToken).ConfigureAwait(false);
+        if (safety?.Error is { } initialError)
+            return (Failed(initialError.Code, initialError.Message), null);
+
+        var head = await ReadHeadAsync(path, cancellationToken).ConfigureAwait(false);
+        if (!SnapshotHeadMatches(repo!, head))
+            return (Failed(BridgeErrorCodes.ConcurrentChange, "仓库 HEAD 已变化，请刷新后重试"), null);
+        var branch = await _git.RunAsync(path, new[] { "rev-parse", "--abbrev-ref", "HEAD" }, cancellationToken)
+            .ConfigureAwait(false);
+        if (!branch.Success) return (MapGitFailure("本地安全检查", branch, cancellationToken), null);
+
+        string? upstream = null;
+        if (checkUpstream && branch.TrimmedStdout != "HEAD")
+        {
+            var before = await ReadUpstreamConfigurationAsync(path, branch.TrimmedStdout, cancellationToken)
+                .ConfigureAwait(false);
+            if (before.Failure is not null) return (before.Failure, null);
+            upstream = before.Value;
+        }
+
+        var warning = await _actions.FetchForLocalOperationAsync(path, offline, cancellationToken).ConfigureAwait(false);
+        var currentHead = await ReadHeadAsync(path, cancellationToken).ConfigureAwait(false);
+        var currentBranch = await _git.RunAsync(path, new[] { "rev-parse", "--abbrev-ref", "HEAD" }, cancellationToken)
+            .ConfigureAwait(false);
+        if (!currentBranch.Success)
+            return (MapGitFailure("本地安全检查", currentBranch, cancellationToken), warning);
+        if (!string.Equals(head, currentHead, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(branch.TrimmedStdout, currentBranch.TrimmedStdout, StringComparison.Ordinal))
+            return (Failed(BridgeErrorCodes.ConcurrentChange, "本地分支或 HEAD 在执行前发生变化，请刷新后重试"), warning);
+
+        if (upstream is not null)
+        {
+            var after = await ReadUpstreamConfigurationAsync(path, branch.TrimmedStdout, cancellationToken)
+                .ConfigureAwait(false);
+            if (after.Failure is not null) return (after.Failure, warning);
+            if (!string.Equals(upstream, after.Value, StringComparison.Ordinal))
+                return (Failed(BridgeErrorCodes.ConcurrentChange, "upstream 配置在执行前发生变化，请刷新后重试"), warning);
+        }
+
+        safety = await _actions.CheckLocalOperationSafetyAsync(path, cancellationToken).ConfigureAwait(false);
+        return safety?.Error is { } finalError
+            ? (Failed(finalError.Code, finalError.Message), warning)
+            : (null, warning);
+    }
+
+    private async Task<(string? Value, BatchItemResult? Failure)> ReadUpstreamConfigurationAsync(
+        string path, string branch, CancellationToken cancellationToken)
+    {
+        var values = new List<string>(2);
+        foreach (var suffix in new[] { "remote", "merge" })
+        {
+            var result = await _git.RunAsync(path,
+                new[] { "config", "--get-all", "branch." + branch + "." + suffix }, cancellationToken)
+                .ConfigureAwait(false);
+            if (!result.Success && (result.ExitCode != 1 || result.TimedOut || result.Canceled
+                || !string.IsNullOrWhiteSpace(result.Stderr)))
+                return (null, MapGitFailure("读取 upstream 配置", result, cancellationToken));
+            values.Add(result.ExitCode.ToString(CultureInfo.InvariantCulture) + "\0" + result.Stdout);
+        }
+        return (string.Join("\0", values), null);
+    }
+
     /// <summary>CREATE 分支（FR-OP-07）：四仓从当前 HEAD 建 <c>args.branch</c>（已存在 → SKIPPED；不切换 HEAD）。</summary>
     public async Task<BatchItemResult> CreateBranchAsync(
         RepoRef? repo,
@@ -1344,8 +1702,9 @@ public sealed partial class BatchOperationService
         var localBeforeSha = localBefore.Success ? localBefore.TrimmedStdout : null;
 
         // 凭据 fail-closed：配置了 token 但凭据作用域非法时不启动网络 fetch。
-        var credentialFailure = _actions.TryBuildCloneCredentialEnvironment(out var credentialEnvironment);
-        if (credentialFailure is not null && !string.IsNullOrWhiteSpace(_config.GiteaToken))
+        var (credentialFailure, credentialEnvironment) =
+            await _actions.PrepareCredentialEnvironmentAsync(local.Path!, "TAG", cancellationToken).ConfigureAwait(false);
+        if (credentialFailure is not null)
         {
             return Failed(
                 credentialFailure.Error?.Code ?? BridgeErrorCodes.GiteaConfigInvalid,
@@ -1419,6 +1778,8 @@ public sealed partial class BatchOperationService
     /// <summary>AC-OP-04：Clone 错误分类（401/403 不重试、404 不重试、网络错误可重试）。</summary>
     private static BatchItemResult ClassifyCloneFailure(GitResult failure, string repoName)
     {
+        if (failure.TimedOut)
+            return Failed(BridgeErrorCodes.Timeout, $"CLONE 远端预检超时：{repoName}；请先人工核对");
         var text = (failure.Stderr + "\n" + failure.Stdout).ToLowerInvariant();
         var code = text switch
         {
@@ -1554,6 +1915,15 @@ public sealed partial class BatchOperationService
     /// <returns>清理的目录数。</returns>
     public int CleanupTrash(int retentionDays)
     {
+        if (_paths is null) return 0;
+        var journal = new OperationJournal(_config);
+        using var guard = journal.AcquireBackupGuard();
+        var protection = new BackupReviewService(_config, journal).ReadUnderGuard().Protection;
+        return CleanupTrash(retentionDays, protection);
+    }
+
+    internal int CleanupTrash(int retentionDays, BackupProtectionSnapshot protection)
+    {
         if (_paths is null)
         {
             return 0;
@@ -1561,7 +1931,8 @@ public sealed partial class BatchOperationService
 
         var days = Math.Clamp(retentionDays, 1, 365);
         var trashRoot = Path.Combine(_paths.Root, TrashDirectoryName);
-        if (!Directory.Exists(trashRoot))
+        using var rootPins = PinDirectoryAncestors(trashRoot);
+        if (rootPins is null)
         {
             return 0;
         }
@@ -1593,7 +1964,20 @@ public sealed partial class BatchOperationService
 
             try
             {
-                Directory.Delete(full, recursive: true);
+                using var stampPin = PinDirectory(full);
+                if (stampPin is null) continue;
+                var children = Directory.GetFileSystemEntries(full);
+                var empty = true;
+                foreach (var child in children)
+                {
+                    if (protection.ProtectTrash(Path.GetFileName(child)) || !DeletePinnedEntry(child))
+                    {
+                        empty = false;
+                    }
+                }
+                if (!empty) continue;
+                stampPin.Dispose();
+                Directory.Delete(full, recursive: false);
                 removed++;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -1609,6 +1993,123 @@ public sealed partial class BatchOperationService
 
         return removed;
     }
+
+    private static bool DeletePinnedEntry(string path)
+    {
+        try
+        {
+            var attributes = File.GetAttributes(path);
+            if ((attributes & FileAttributes.ReparsePoint) != 0) return false;
+            if ((attributes & FileAttributes.Directory) == 0)
+            {
+                File.Delete(path);
+                return true;
+            }
+
+            using var pin = PinDirectory(path);
+            if (pin is null) return false;
+            var empty = true;
+            foreach (var child in Directory.EnumerateFileSystemEntries(path))
+                if (!DeletePinnedEntry(child)) empty = false;
+            if (!empty) return false;
+            pin.Dispose();
+            Directory.Delete(path, recursive: false);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+            or ArgumentException or NotSupportedException)
+        {
+            HostLog.Warn($"清理过期 .trash 子项失败（{ex.GetType().Name}）");
+            return false;
+        }
+    }
+
+    internal static IDisposable? PinDirectoryAncestors(string path)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        var pins = new List<SafeFileHandle>();
+        var succeeded = false;
+        try
+        {
+            var full = Path.GetFullPath(path);
+            var root = Path.GetPathRoot(full);
+            if (string.IsNullOrWhiteSpace(root)) return null;
+            var current = root;
+            foreach (var part in full[root.Length..].Split(
+                         new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+                         StringSplitOptions.RemoveEmptyEntries))
+            {
+                current = Path.Combine(current, part);
+                var pin = PinDirectory(current);
+                if (pin is null) return null;
+                pins.Add(pin);
+            }
+            succeeded = pins.Count > 0;
+            return succeeded ? new DirectoryPins(pins) : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+            or ArgumentException or NotSupportedException) { return null; }
+        finally
+        {
+            if (!succeeded)
+                foreach (var pin in pins) pin.Dispose();
+        }
+    }
+
+    private static SafeFileHandle? PinDirectory(string path)
+    {
+        // Deny delete-sharing so validated path components cannot be swapped during traversal.
+        const uint shareReadWrite = 1 | 2;
+        const uint openExisting = 3;
+        const uint backupSemantics = 0x02000000;
+        const uint openReparsePoint = 0x00200000;
+        const uint listDirectory = 0x00000001;
+        var handle = OpenDirectoryForCleanup(path, listDirectory, shareReadWrite, IntPtr.Zero,
+            openExisting, backupSemantics | openReparsePoint, IntPtr.Zero);
+        if (handle.IsInvalid || !GetDirectoryInformation(handle, out var information)
+            || (information.Attributes & (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint))
+                != (uint)FileAttributes.Directory)
+        {
+            handle.Dispose();
+            return null;
+        }
+        return handle;
+    }
+
+    private sealed class DirectoryPins(List<SafeFileHandle> pins) : IDisposable
+    {
+        public void Dispose()
+        {
+            for (var index = pins.Count - 1; index >= 0; index--) pins[index].Dispose();
+            pins.Clear();
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DirectoryInformation
+    {
+        internal uint Attributes;
+        internal uint CreationTimeLow;
+        internal uint CreationTimeHigh;
+        internal uint LastAccessTimeLow;
+        internal uint LastAccessTimeHigh;
+        internal uint LastWriteTimeLow;
+        internal uint LastWriteTimeHigh;
+        internal uint Volume;
+        internal uint SizeHigh;
+        internal uint SizeLow;
+        internal uint LinkCount;
+        internal uint IndexHigh;
+        internal uint IndexLow;
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle OpenDirectoryForCleanup(string path, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandle", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetDirectoryInformation(SafeFileHandle handle, out DirectoryInformation information);
 
     // ---------------------------------------------------------------- helpers
 
@@ -1891,14 +2392,17 @@ public sealed partial class BatchOperationService
     }
 
     /// <summary>未推送提交数：无可用 upstream 时返回 <c>null</c>（无法确认）。</summary>
-    private async Task<int?> CountUnpushedAsync(string localPath, CancellationToken cancellationToken)
+    private async Task<int?> CountUnpushedAsync(string localPath, CancellationToken cancellationToken) =>
+        (await CountUnpushedWithResultAsync(localPath, cancellationToken).ConfigureAwait(false)).Count;
+
+    private async Task<(int? Count, GitResult? Failure)> CountUnpushedWithResultAsync(string localPath, CancellationToken cancellationToken)
     {
         var upstream = await _git
             .RunAsync(localPath, new[] { "rev-parse", "--verify", "--quiet", "@{upstream}" }, cancellationToken)
             .ConfigureAwait(false);
         if (!upstream.Success || upstream.TrimmedStdout.Length == 0)
         {
-            return null;
+            return (null, upstream);
         }
 
         var count = await _git
@@ -1907,10 +2411,10 @@ public sealed partial class BatchOperationService
         if (!count.Success
             || !int.TryParse(count.TrimmedStdout, NumberStyles.Integer, CultureInfo.InvariantCulture, out var ahead))
         {
-            return null;
+            return (null, count);
         }
 
-        return ahead;
+        return (ahead, null);
     }
 
     private async Task<bool> HasStashAsync(string localPath, CancellationToken cancellationToken)
@@ -1989,18 +2493,21 @@ public sealed partial class BatchOperationService
             $"{action} 失败（exit={result.ExitCode}）：{summary}");
     }
 
-    private async Task<string?> ReadHeadAsync(string localPath, CancellationToken cancellationToken)
+    private async Task<string?> ReadHeadAsync(string localPath, CancellationToken cancellationToken) =>
+        (await ReadHeadWithResultAsync(localPath, cancellationToken).ConfigureAwait(false)).Head;
+
+    private async Task<(string? Head, GitResult Result)> ReadHeadWithResultAsync(string localPath, CancellationToken cancellationToken)
     {
         var result = await _git
             .RunAsync(localPath, new[] { "rev-parse", "HEAD" }, cancellationToken)
             .ConfigureAwait(false);
         if (!result.Success)
         {
-            return null;
+            return (null, result);
         }
 
         var head = result.TrimmedStdout;
-        return head.Length is > 0 and <= 64 ? head : null;
+        return (head.Length is > 0 and <= 64 ? head : null, result);
     }
 
     private static string RedactSummary(string text)

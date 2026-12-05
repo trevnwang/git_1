@@ -68,7 +68,12 @@ public sealed class JobEngineTests
         await DispatchAsync(router, "getSnapshot", null);
 
         var events = new ConcurrentBag<object>();
-        router.EventSink = envelope => events.Add(envelope);
+        var completedEvent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        router.EventSink = envelope =>
+        {
+            events.Add(envelope);
+            if (envelope is JobUpdatedEventDto { State: "SUCCESS" }) completedEvent.TrySetResult();
+        };
 
         var batch = await DispatchAsync(
             router,
@@ -103,12 +108,17 @@ public sealed class JobEngineTests
         var single = await DispatchAsync(router, "getJob", new { jobId = accepted.JobId });
         Assert.True(single.Ok);
         Assert.Equal(accepted.JobId, Assert.IsType<JobDto>(single.Data).Id);
+        await completedEvent.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
         // JOB_UPDATED 事件信封（AC-UI-10c② 固定形状）：
         // { event:"JOB_UPDATED", jobId, current:JobDto, data:JobDto, state, total, cancellable }。
-        var envelopes = events
+        var emittedEvents = events
             .Select(envelope => JsonSerializer.Serialize(envelope, WebJson))
             .Select(json => JsonDocument.Parse(json))
+            .ToList();
+        var envelopes = emittedEvents
+            .Where(document => document.RootElement.TryGetProperty("event", out var name)
+                && name.GetString() == "JOB_UPDATED")
             .ToList();
         try
         {
@@ -140,7 +150,7 @@ public sealed class JobEngineTests
         }
         finally
         {
-            envelopes.ForEach(document => document.Dispose());
+            emittedEvents.ForEach(document => document.Dispose());
         }
 
         // 审计：每 item 恰 1 行，均含 jobId/jobItemId/result，且无 token/Authorization。
@@ -255,7 +265,7 @@ public sealed class JobEngineTests
     // ------------------------------------------------------------------ 矩阵/前置 → SKIPPED（不失败整个 job）
 
     [Fact]
-    public async Task RunBatch_Pull_MatrixBlocked_IsSkippedNotFailed()
+    public async Task ReviewedPull_DirtyRepository_IsSkippedNotFailed()
     {
         using var fixture = BatchWorkspace.Create("CF100A_Demo_Impl");
         var config = TestAudit.NewConfig(fixture.Root);
@@ -263,20 +273,16 @@ public sealed class JobEngineTests
         using var router = new HostCommandRouter(config, snapshots, new RecordingLauncher());
         await DispatchAsync(router, "getSnapshot", null);
 
-        // 修改 tracked 文件 → 扫描态 DIRTY（矩阵 DIRTY.PULL = N）。
+        // 修改 tracked 文件 → 预检拒绝并逐仓报告。
         File.WriteAllText(Path.Combine(fixture.Clones["CF100A_Demo_Impl"], "README.md"), "dirty");
-        var batch = await DispatchAsync(
-            router,
-            "runBatch",
-            new { kind = "PULL", componentIds = new[] { "CF100A_Demo" }, repoTypes = new[] { "IMPL" } });
-        var accepted = Assert.IsType<RunBatchResultDto>(Assert.IsType<CommandResult>(batch).Data);
+        var accepted = await SubmitReviewedPullAsync(router, "CF100A_Demo", new[] { "IMPL" });
 
         var job = await WaitJobAsync(router, accepted.JobId);
         Assert.Equal("SUCCESS", job.State);
         var item = Assert.Single(job.Items);
         Assert.Equal("SKIPPED", item.State);
-        Assert.Equal(BridgeErrorCodes.ActionNotAllowed, item.ErrorCode);
-        Assert.Contains("DIRTY", item.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(BridgeErrorCodes.DirtyWorktree, item.ErrorCode);
+        Assert.Contains("工作区", item.Message, StringComparison.Ordinal);
     }
 
     // ------------------------------------------------------------------ 取消（PENDING / RUNNING）
@@ -580,7 +586,7 @@ public sealed class JobEngineTests
         var preHead = GitRemoteFixture.Head(fixture.CloneB);
         fixture.CommitAndPushFromA("remote advance");
         TestGit.Run(fixture.CloneB, "fetch", "-q", "origin");
-        var remoteHead = GitRemoteFixture.Head(fixture.BarePath);
+        var remoteHead = GitRemoteFixture.BareHead(fixture.BarePath);
 
         // 作业开始时 read-through 刷新快照，保证矩阵判定为 DIVERGED。
         Assert.True((await DispatchAsync(router, "refresh", null)).Ok);
@@ -968,7 +974,7 @@ public sealed class JobEngineTests
         var preHead = GitRemoteFixture.Head(fixture.CloneB);
         fixture.CommitAndPushFromA("remote advance");
         TestGit.Run(fixture.CloneB, "fetch", "-q", "origin");
-        var remoteHead = GitRemoteFixture.Head(fixture.BarePath);
+        var remoteHead = GitRemoteFixture.BareHead(fixture.BarePath);
         Assert.True((await DispatchAsync(router, "refresh", null)).Ok);
 
         // ① 未输入 confirmText；② 错误/大小写不匹配 confirmText → 均默认阻断、零写。
@@ -1497,7 +1503,7 @@ public sealed class JobEngineTests
 
         // 删除远端 main（模拟 UPSTREAM_GONE）。
         var bare = fixture.Bares["CF211A_Gone_IMPL"];
-        TestGit.Run(bare, "update-ref", "-d", "refs/heads/main");
+        TestGit.RunBare(bare, "update-ref", "-d", "refs/heads/main");
         var clone = fixture.Clones["CF211A_Gone_IMPL"];
         var head = TestGit.Capture(clone, "rev-parse", "HEAD");
 
@@ -1684,7 +1690,7 @@ public sealed class JobEngineTests
         Assert.Equal(2, retryJob.Items.Count(item => item.State == "FAILED"));
     }
     [Fact]
-    public async Task RunBatch_Pull_FastForward_NoMergeCommit()
+    public async Task ReviewedPull_FastForward_NoMergeCommit()
     {
         using var fixture = BatchWorkspace.Create("CF202A_Pull_IMPL");
         var config = TestAudit.NewConfig(fixture.Root);
@@ -1705,13 +1711,7 @@ public sealed class JobEngineTests
             TestGit.Run(seed, "push", "-q", "origin", "main");
             var remoteHead = TestGit.Capture(seed, "rev-parse", "HEAD");
 
-            var batch = await DispatchAsync(router, "runBatch", new
-            {
-                kind = "PULL",
-                componentIds = new[] { "CF202A_Pull" },
-                repoTypes = new[] { "IMPL" }
-            });
-            var accepted = Assert.IsType<RunBatchResultDto>(Assert.IsType<CommandResult>(batch).Data);
+            var accepted = await SubmitReviewedPullAsync(router, "CF202A_Pull", new[] { "IMPL" });
             var job = await WaitJobAsync(router, accepted.JobId);
             Assert.Equal("SUCCESS", job.State);
             Assert.All(job.Items, item => Assert.Equal("OK", item.State));
@@ -1932,7 +1932,7 @@ public sealed class JobEngineTests
         TestGit.Run(clone, "commit", "-q", "--allow-empty", "-m", "local");
         var publish = await batch.FixUpstreamAsync(repoRef, "IMPL", new StoredJobArguments(null, null, null, true, false, false, false, false, false, null, null, false, "PUBLISH"), CancellationToken.None);
         Assert.True(publish.State == JobItemStates.Ok, publish.ErrorCode + ":" + publish.Message);
-        Assert.False(string.IsNullOrWhiteSpace(TestGit.Capture(bare, "rev-parse", "refs/heads/feature/local")));
+        Assert.False(string.IsNullOrWhiteSpace(TestGit.CaptureBare(bare, "rev-parse", "refs/heads/feature/local")));
         Assert.Equal("origin", TestGit.Capture(clone, "config", "--get", "branch.feature/local.remote"));
 
         // UNSET_BUT_EXISTS：远程存在但未设 tracking。
@@ -1942,7 +1942,7 @@ public sealed class JobEngineTests
         Assert.Equal("origin", TestGit.Capture(clone, "config", "--get", "branch.feature/local.remote"));
 
         // UPSTREAM_GONE：远程删掉后清除 upstream。
-        TestGit.Run(bare, "update-ref", "-d", "refs/heads/feature/local");
+        TestGit.RunBare(bare, "update-ref", "-d", "refs/heads/feature/local");
         var clear = await batch.FixUpstreamAsync(repoRef, "IMPL", new StoredJobArguments(null, null, null, true, false, false, false, false, false, null, null, false, "CLEAR_UPSTREAM"), CancellationToken.None);
         Assert.True(clear.State == JobItemStates.Ok, clear.ErrorCode + ":" + clear.Message);
     }
@@ -2260,6 +2260,28 @@ public sealed class JobEngineTests
         string jobId,
         int timeoutMs = 60000) =>
         await WaitUntilAsync(router, jobId, IsTerminalJob, timeoutMs).ConfigureAwait(false);
+
+    private static async Task<RunBatchResultDto> SubmitReviewedPullAsync(
+        HostCommandRouter router, string componentId, string[] repoTypes)
+    {
+        var begin = await DispatchAsync(router, "beginPullReview", new { componentIds = new[] { componentId }, repoTypes });
+        Assert.True(begin.Ok, Describe(begin));
+        var reviewId = JsonSerializer.SerializeToElement(begin.Data, WebJson).GetProperty("reviewId").GetString()!;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        while (true)
+        {
+            var result = await DispatchAsync(router, "getPullReview", new { reviewId });
+            Assert.True(result.Ok, Describe(result));
+            var page = JsonSerializer.SerializeToElement(result.Data, WebJson);
+            var status = page.GetProperty("status").GetString();
+            if (status == "READY") break;
+            Assert.Equal("PREPARING", status);
+            await Task.Delay(25, timeout.Token);
+        }
+        var submitted = await DispatchAsync(router, "executePullReview", new { reviewId });
+        Assert.True(submitted.Ok, Describe(submitted));
+        return Assert.IsType<RunBatchResultDto>(submitted.Data);
+    }
 
     private static async Task<JobDto> WaitUntilAsync(
         HostCommandRouter router,

@@ -97,7 +97,7 @@ const activeJobs = computed(() => w.activeJobs())
 const historyJobs = computed(() => w.historyJobs())
 const shownJobs = computed<JobVm[]>(() => (state.tasksSegment === 'active' ? activeJobs.value : historyJobs.value))
 const jobsSummary = computed(
-  () => `进行中 ${activeJobs.value.length} · 历史 ${historyJobs.value.length} · 当前队列 ${state.taskCount}`,
+  () => `进行中 ${state.jobsActiveTotal} · 历史 ${state.jobsHistoryTotal} · 当前队列 ${state.taskCount}`,
 )
 const jobsSourceLabel = computed(() => (state.jobsSource === 'mock' ? 'Mock 作业' : 'Host 作业'))
 const jobsUpdatedText = computed(() =>
@@ -200,15 +200,50 @@ function onRetry(job: JobVm): void {
             type="button"
             class="drawer-btn"
             data-testid="task-refresh"
-            :aria-busy="state.jobsLoading"
-            title="刷新任务列表（进行中作业自动轮询）"
-            @click="w.refreshJobs(true)"
-          >{{ state.jobsLoading ? '刷新中…' : '刷新' }}</button>
+            :aria-busy="state.jobsLoading || state.backupReviews.status === 'loading'"
+            title="刷新任务及待核对备份"
+            @click="w.refreshTaskCenter()"
+          >{{ state.jobsLoading || state.backupReviews.status === 'loading' ? '刷新中…' : '刷新' }}</button>
         </div>
         <div class="task-meta-row">
           <span class="task-updated" data-testid="task-updated">{{ jobsUpdatedText }}</span>
           <span class="task-source-note">{{ state.jobsSource === 'mock' ? 'Mock 演示作业：批量提交会生成新作业' : 'JOB_UPDATED 事件驱动 + 轮询兜底' }}</span>
         </div>
+
+        <section
+          v-if="!w.isMockMode() && (state.backupReviews.status !== 'ready' || state.backupReviews.total > 0)"
+          class="backup-reviews"
+          data-testid="backup-reviews"
+          aria-label="待核对备份"
+        >
+          <strong>待核对备份<span v-if="state.backupReviews.total"> · {{ state.backupReviews.total }}</span></strong>
+          <p>结果未知的操作关联备份会保留；核对后确认，过期备份才能在后续清理时删除。</p>
+          <div v-if="state.backupReviews.status === 'error'" role="alert">
+            无法读取待核对备份：{{ state.backupReviews.error }}
+            <button type="button" class="drawer-btn" @click="w.loadBackupReviews(state.backupReviews.offset)">重试</button>
+          </div>
+          <div v-else-if="state.backupReviews.status === 'loading' && state.backupReviews.items.length === 0">正在检查…</div>
+          <ul v-else>
+            <li v-for="review in state.backupReviews.items" :key="review.id" data-testid="backup-review">
+              <span>
+                <b>{{ review.action }}</b> · {{ review.componentId ?? '组件未记录' }} / {{ review.repoType ?? '仓类型未记录' }}
+                <span class="backup-review-path">{{ review.localPath ?? '仓库路径未记录，请检查任务与审计记录' }}</span>
+                <span class="backup-review-path">开始：{{ review.startedAt || '未记录' }} · 操作：{{ review.id }}</span>
+                <span v-if="review.jobId" class="backup-review-path">任务：{{ review.jobId }}</span>
+              </span>
+              <button type="button" class="drawer-btn" data-testid="backup-review-confirm"
+                :disabled="state.backupReviews.confirmingId !== null"
+                @click="w.requestBackupReview(review)">确认已核对</button>
+            </li>
+          </ul>
+          <nav v-if="state.backupReviews.nextOffset !== null || state.backupReviews.offset > 0" class="task-pagination" aria-label="待核对备份分页">
+            <span>第 {{ state.backupReviews.offset + 1 }}–{{ state.backupReviews.offset + state.backupReviews.items.length }} 条 / 共 {{ state.backupReviews.total }} 条</span>
+            <button type="button" class="drawer-btn" :disabled="state.backupReviews.status === 'loading' || state.backupReviews.offset === 0"
+              @click="w.previousBackupReviewsPage()">上一页</button>
+            <button type="button" class="drawer-btn" :disabled="state.backupReviews.status === 'loading' || state.backupReviews.nextOffset === null"
+              @click="w.nextBackupReviewsPage()">下一页</button>
+          </nav>
+        </section>
 
         <div class="task-tabs" role="tablist" aria-label="任务分段">
           <button
@@ -219,7 +254,7 @@ function onRetry(job: JobVm): void {
             :aria-selected="state.tasksSegment === 'active'"
             data-testid="task-segment-active"
             @click="w.setTasksSegment('active')"
-          >进行中 <span class="tab-count">{{ activeJobs.length }}</span>
+          >进行中 <span class="tab-count">{{ state.jobsActiveTotal }}</span>
             <span
               v-if="state.tasksUnreadActive > 0"
               class="tab-new"
@@ -235,8 +270,22 @@ function onRetry(job: JobVm): void {
             :aria-selected="state.tasksSegment === 'history'"
             data-testid="task-segment-history"
             @click="w.setTasksSegment('history')"
-          >历史 <span class="tab-count">{{ historyJobs.length }}</span></button>
+          >历史 <span class="tab-count">{{ state.jobsHistoryTotal }}</span></button>
         </div>
+
+        <nav
+          v-if="state.jobsSource === 'host' && state.jobsTotal > 0 && state.jobsStatus !== 'error'"
+          class="task-pagination"
+          aria-label="任务分页"
+        >
+          <span data-testid="task-page-summary">
+            第 {{ shownJobs.length ? state.jobsOffset + 1 : 0 }}–{{ Math.min(state.jobsOffset + shownJobs.length, state.jobsTotal) }} 条 / 共 {{ state.jobsTotal }} 条
+          </span>
+          <button type="button" class="drawer-btn" data-testid="task-page-previous"
+            :disabled="state.jobsLoading || state.jobsOffset === 0" @click="w.previousJobsPage()">上一页</button>
+          <button type="button" class="drawer-btn" data-testid="task-page-next"
+            :disabled="state.jobsLoading || state.jobsNextOffset === null" @click="w.nextJobsPage()">下一页</button>
+        </nav>
 
         <div v-if="state.jobsStatus === 'loading' && state.jobs.length === 0" class="task-loading" data-testid="task-loading">
           正在读取任务列表…
@@ -402,8 +451,23 @@ function onRetry(job: JobVm): void {
       <!-- 通知中心 -->
       <div v-else class="drawer-body">
         <div class="drawer-toolbar">
-          <span class="summary">{{ w.unread() }} 条未读 · 应用内通知（Mock）</span>
-          <button type="button" class="drawer-btn" @click="w.markAllRead()">全部已读</button>
+          <span class="summary">
+            {{ w.unread() }} 条未读 · {{ state.notificationsTotal }} 条
+            {{ state.notificationsSource === 'mock' ? '（演示）' : '· 应用内通知' }}
+          </span>
+          <button type="button" class="drawer-btn" :disabled="w.unread() === 0" @click="w.markAllRead()">全部已读</button>
+          <button type="button" class="drawer-btn" :disabled="state.notificationsTotal === 0" @click="w.clearNotifications()">清除</button>
+        </div>
+        <div v-if="state.notificationsStatus === 'error'" class="task-error" role="alert">
+          <div class="task-error-title">通知不可用</div>
+          <div class="task-error-detail">{{ state.notificationsError }}</div>
+          <button type="button" class="drawer-btn" @click="w.loadNotifications()">重试</button>
+        </div>
+        <div v-else-if="state.notificationsStatus === 'loading' && state.notifications.length === 0" class="task-loading">
+          正在读取通知…
+        </div>
+        <div v-else-if="state.notifications.length === 0" class="summary">
+          暂无通知
         </div>
         <div class="notif-list">
           <div v-for="item in state.notifications" :key="item.id" class="notif" :class="{ unread: !item.read }">
@@ -413,7 +477,18 @@ function onRetry(job: JobVm): void {
               <div class="notif-detail">{{ item.detail }}</div>
             </div>
             <span class="notif-at">{{ formatAgo(item.at, state.now) }}</span>
+            <button v-if="!item.read" type="button" class="drawer-btn" @click="w.markNotificationRead(item.id)">
+              标为已读
+            </button>
           </div>
+        </div>
+        <div v-if="state.notificationsSource === 'host' && state.notificationsTotal > 0" class="drawer-toolbar">
+          <button type="button" class="drawer-btn" :disabled="state.notificationsOffset === 0"
+            @click="w.loadNotifications(Math.max(0, state.notificationsOffset - 100))">上一页</button>
+          <span class="summary">{{ state.notificationsOffset + 1 }}–{{ Math.min(state.notificationsOffset + state.notifications.length, state.notificationsTotal) }} / {{ state.notificationsTotal }}</span>
+          <button type="button" class="drawer-btn"
+            :disabled="state.notificationsOffset + state.notifications.length >= state.notificationsTotal"
+            @click="w.loadNotifications(state.notificationsOffset + 100)">下一页</button>
         </div>
 
         <div class="section-title">CI 事件（CI-6）</div>
@@ -493,6 +568,14 @@ function onRetry(job: JobVm): void {
 
 /* ── 任务中心 ── */
 .task-toolbar { display: flex; align-items: center; gap: 8px; }
+.backup-reviews { padding: 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 12px; }
+.backup-reviews p { margin: 4px 0 8px; color: var(--text-2); }
+.backup-reviews ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.backup-reviews li { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.backup-review-path { display: block; color: var(--text-2); overflow-wrap: anywhere; }
+.task-pagination { display: flex; align-items: center; justify-content: flex-end; gap: 8px; font-size: 11px; color: var(--text-2); }
+.task-pagination span { flex: 1; }
+.task-pagination button:disabled { opacity: .5; cursor: not-allowed; }
 .task-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 10px; color: var(--text-2); }
 .task-source-note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); }

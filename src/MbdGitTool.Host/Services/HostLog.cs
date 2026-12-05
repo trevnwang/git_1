@@ -7,6 +7,7 @@ namespace MbdGitTool.Host.Services;
 
 /// <summary>
 /// 极简宿主日志（M1）：写 <c>%LOCALAPPDATA%\MbdGitTool\logs\host.log</c>，单文件 10MB 滚动由 M3 完善。
+/// <para>调试构建可通过 <c>MBD_TEST_LOG_ROOT</c> 将测试日志重定向到独立目录；发布构建不读取此变量。</para>
 /// <para>兼容旧日志：若 <c>host-m0.log</c> 已存在且新日志尚不存在，首次写入前把旧日志复制为 host.log 的基线。</para>
 /// <para><b>安全</b>：所有消息先做凭据脱敏（token/Authorization/access_token/URL userinfo），禁止明文 token 落盘。</para>
 /// </summary>
@@ -19,10 +20,20 @@ public static partial class HostLog
     private static readonly object Sync = new();
 
     /// <summary>日志目录（12.7 数据落点）。</summary>
-    public static string LogDirectory => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "MbdGitTool",
-        "logs");
+    public static string LogDirectory
+    {
+        get
+        {
+#if DEBUG
+            var testRoot = Environment.GetEnvironmentVariable("MBD_TEST_LOG_ROOT");
+            if (!string.IsNullOrWhiteSpace(testRoot)) return testRoot;
+#endif
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "MbdGitTool",
+                "logs");
+        }
+    }
 
     /// <summary>当前日志文件路径。</summary>
     public static string LogFilePath => Path.Combine(LogDirectory, LogFileName);

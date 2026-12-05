@@ -148,7 +148,7 @@ public sealed class OperationAuditService
         Database?.Initialize();
 
         // FR-OP-09 / ADR D-026 P1-4：启动/初始化即把回退队列 + 主 JSONL 中 DB 缺失行回填
-        // （按 requestId+jobItemId+ts+action 稳定键去重；成功清空 fallback；失败仅告警，下次再试）。
+        // （普通行按稳定键去重，恢复审计按 journal ID 去重；成功清空 fallback；失败下次再试）。
         if (Database is not null)
         {
             var backfill = BackfillFromJsonlAndFallback();
@@ -210,7 +210,7 @@ public sealed class OperationAuditService
     /// <see cref="FallbackFilePath"/> 回退队列，下次启动/初始化回填；<paramref name="allowFallback"/>=false
     /// 仅用于 repair 自身审计行（“不写回退”）。</para>
     /// </summary>
-    public void Record(
+    public bool Record(
         string? action,
         string? componentId,
         string? repoType,
@@ -226,7 +226,8 @@ public sealed class OperationAuditService
         string? jobItemId = null,
         string? result = null,
         string? backupRef = null,
-        bool allowFallback = true)
+        bool allowFallback = true,
+        bool requireJsonl = false)
     {
         var ts = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
         var actionText = Sanitize(action) ?? "UNKNOWN";
@@ -273,10 +274,8 @@ public sealed class OperationAuditService
             HostLog.Warn($"审计行序列化失败（{ex.GetType().Name}）：{FilePath}");
         }
 
-        if (line is not null)
-        {
-            WriteJsonLine(line);
-        }
+        var jsonlWritten = line is not null && WriteJsonLine(line, flushToDisk: requireJsonl);
+        if (requireJsonl && !jsonlWritten) return false;
 
         // SQLite 双写（旁路）：失败进回退队列；列映射见 §8.1（target/before/after JSON 投影）。
         var entry = new OperationLogEntry(
@@ -307,6 +306,8 @@ public sealed class OperationAuditService
                 WriteFallbackLine(line);
             }
         }
+
+        return jsonlWritten;
     }
 
     /// <summary>SQLite 单行写入（旁路失败返回 false；不抛异常）。</summary>
@@ -409,7 +410,7 @@ public sealed class OperationAuditService
 
     /// <summary>
     /// M2b-2b 启动回填（FR-OP-09 / ADR D-026 P1-4）：把主 JSONL + 回退队列中 SQLite 缺失的行
-    /// 按稳定键（<c>requestId+jobItemId+ts+action</c>）回填；回退队列中成功回填的行清除，失败/不可解析的保留。
+    /// 普通行按稳定键回填，未知结果的恢复审计按 journal ID 去重；回退队列中成功回填的行清除，失败/不可解析的保留。
     /// 失败只告警（返回 <see cref="AuditBackfillResult.Succeeded"/>=false）。
     /// </summary>
     public AuditBackfillResult BackfillFromJsonlAndFallback()
@@ -425,7 +426,14 @@ public sealed class OperationAuditService
             return new AuditBackfillResult(0, 0, CountFallbackLines(), Succeeded: false);
         }
 
+        var existingReconcileIds = Database.QueryReconcileAuditIds();
+        if (existingReconcileIds is null)
+        {
+            return new AuditBackfillResult(0, 0, CountFallbackLines(), Succeeded: false);
+        }
+
         var keySet = new HashSet<string>(keys, StringComparer.Ordinal);
+        var reconcileIds = new HashSet<string>(existingReconcileIds, StringComparer.Ordinal);
         var inserted = 0;
         var skipped = 0;
         var dbHealthy = true;
@@ -441,6 +449,12 @@ public sealed class OperationAuditService
 
             var key = AuditDatabase.BuildStableKey(entry.RequestId, entry.JobItemId, entry.Ts, entry.Action);
             if (!keySet.Add(key))
+            {
+                skipped++;
+                continue;
+            }
+
+            if (IsReconcileAudit(entry) && !reconcileIds.Add(entry.RequestId!))
             {
                 skipped++;
                 continue;
@@ -478,6 +492,12 @@ public sealed class OperationAuditService
                     continue;
                 }
 
+                if (IsReconcileAudit(entry) && !reconcileIds.Add(entry.RequestId!))
+                {
+                    skipped++;
+                    continue;
+                }
+
                 if (Database.Insert(entry))
                 {
                     inserted++;
@@ -507,6 +527,11 @@ public sealed class OperationAuditService
 
         return new AuditBackfillResult(inserted, skipped, remaining.Count, dbHealthy);
     }
+
+    private static bool IsReconcileAudit(OperationLogEntry entry) =>
+        entry.Action == JournalReconciler.ReconcileAction
+        && entry.Result == JournalReconciler.UnknownApplied
+        && !string.IsNullOrWhiteSpace(entry.RequestId);
 
     /// <summary>重写回退队列（空 = 删除文件）；失败仅告警（下次启动重试）。</summary>
     private void WriteFallbackRemaining(IReadOnlyList<string> remaining)
@@ -594,6 +619,7 @@ public sealed class OperationAuditService
         }
 
         var keys = new HashSet<string>(StringComparer.Ordinal);
+        var reconcileIds = new HashSet<string>(StringComparer.Ordinal);
         var inserted = 0;
         var skipped = 0;
 
@@ -612,9 +638,16 @@ public sealed class OperationAuditService
                 continue;
             }
 
+            if (IsReconcileAudit(entry) && reconcileIds.Contains(entry.RequestId!))
+            {
+                skipped++;
+                continue;
+            }
+
             if (Database.Insert(entry))
             {
                 inserted++;
+                if (IsReconcileAudit(entry)) reconcileIds.Add(entry.RequestId!);
             }
         }
 
@@ -637,9 +670,16 @@ public sealed class OperationAuditService
                 continue;
             }
 
+            if (IsReconcileAudit(entry) && reconcileIds.Contains(entry.RequestId!))
+            {
+                skipped++;
+                continue;
+            }
+
             if (Database.Insert(entry))
             {
                 inserted++;
+                if (IsReconcileAudit(entry)) reconcileIds.Add(entry.RequestId!);
             }
             else
             {
@@ -703,6 +743,44 @@ public sealed class OperationAuditService
             HostLog.Warn($"审计 JSONL 读取失败（{ex.GetType().Name}）：{FilePath}");
             return Array.Empty<string>();
         }
+    }
+
+    internal HashSet<string> ReadReconcileAuditIds()
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        try
+        {
+            lock (_sync)
+            {
+                foreach (var line in File.ReadLines(FilePath))
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    var entry = ParseAuditLine(line)
+                        ?? throw new InvalidDataException("审计文件含损坏行，无法核对恢复审计");
+                    if (entry.Action == JournalReconciler.ReconcileAction
+                        && entry.Result == JournalReconciler.UnknownApplied
+                        && !string.IsNullOrWhiteSpace(entry.RequestId))
+                        ids.Add(entry.RequestId);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            // 尚无 JSONL 时仍须检查 SQLite 中的历史审计。
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+            or NotSupportedException or ArgumentException)
+        {
+            HostLog.Warn($"恢复审计读取失败（{ex.GetType().Name}）：{FilePath}");
+            throw new IOException("无法核对恢复审计，请检查审计文件", ex);
+        }
+        if (DatabaseAvailable)
+        {
+            // SQLite 是旁路；查询失败时写入及后续回填仍按恢复 ID 去重。
+            var databaseIds = Database!.QueryReconcileAuditIds();
+            if (databaseIds is not null) ids.UnionWith(databaseIds);
+        }
+        return ids;
     }
 
     /// <summary>把 JSONL/回退队列行解析为 SQLite 行（缺字段按 M2a 兼容口径补齐；损坏行返回 null）。</summary>
@@ -1092,7 +1170,7 @@ public sealed class OperationAuditService
 
     // ------------------------------------------------------------------ JSONL
 
-    private void WriteJsonLine(string line)
+    private bool WriteJsonLine(string line, bool flushToDisk = false)
     {
         try
         {
@@ -1110,8 +1188,9 @@ public sealed class OperationAuditService
                     bufferSize: 4096,
                     FileOptions.None);
                 stream.Write(bytes, 0, bytes.Length);
-                stream.Flush();
+                stream.Flush(flushToDisk);
             }
+            return true;
         }
         catch (Exception ex) when (ex is IOException
             or UnauthorizedAccessException
@@ -1121,6 +1200,7 @@ public sealed class OperationAuditService
         {
             // 审计失败不影响动作；不记录字段内容（可能含路径/仓库名）。
             HostLog.Warn($"审计写入失败（{ex.GetType().Name}）：{FilePath}");
+            return false;
         }
     }
 

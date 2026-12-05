@@ -79,7 +79,7 @@ public sealed class M2bCrashDrillTests
     }
 
     [Fact]
-    public async Task RealProcessCrashBeforeWrite_ReconcileMarksNotApplied()
+    public async Task RealProcessCrashBeforeWrite_ReconcileMarksUnknownWithoutProof()
     {
         var repoRoot = FindRepoRoot();
         var workerDll = EnsureWorker(repoRoot);
@@ -114,9 +114,9 @@ public sealed class M2bCrashDrillTests
         Assert.Equal(1, journal.CountUnresolved());
         var config = TestAudit.NewConfig();
         var report = new JournalReconciler(journal, new OperationAuditService(config)).Reconcile();
-        Assert.Equal(1, report.NotApplied);
-        Assert.Equal(0, report.UnknownApplied);
-        Assert.Equal(JournalReconciler.NotApplied, report.Items[0].Status);
+        Assert.Equal(0, report.NotApplied);
+        Assert.Equal(1, report.UnknownApplied);
+        Assert.Equal(JournalReconciler.UnknownApplied, report.Items[0].Status);
         Assert.Equal(0, journal.CountUnresolved());
     }
     private static string EnsureWorker(string repoRoot)

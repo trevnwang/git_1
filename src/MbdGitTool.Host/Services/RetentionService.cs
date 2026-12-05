@@ -12,11 +12,12 @@ namespace MbdGitTool.Host.Services;
 /// <summary>
 /// M2b-2 本地保留清理（启动 + <c>cleanupRetention</c> 命令；SRS FR-OP-06/09/11、D-017/H-05）：
 /// <para>① <c>&lt;workspace&gt;\.trash\&lt;stamp&gt;</c> 超过 <see cref="TrashRetentionDays"/> 天（D-017 统一 30 天）；</para>
-/// <para>② 各本地仓 <c>refs/backup/sync/*</c> 超过 <see cref="AppConfig.EffectiveBackupRetentionDays"/>
-/// （默认 30，附录 D 范围 7–90；只删本地 ref，不触碰远端）；</para>
+/// <para>② 各本地仓 <c>refs/backup/sync/*</c> 和 <c>refs/backup/restore/*</c> 超过
+/// <see cref="AppConfig.EffectiveBackupRetentionDays"/>（只删本地 ref，不触碰远端）；</para>
 /// <para>③ <c>operation_log</c> SQLite 行 + JSONL 行超过 <see cref="AppConfig.EffectiveAuditRetentionDays"/>
 /// （默认 90 天，FR-OP-09/FR-OPS-02）。</para>
-/// <para>清理结束后写 1 行审计（action=<c>CLEANUP_RETENTION</c>）并记日志；绝不删除保留期内数据、绝不写远端。</para>
+/// <para>清理及 journal 收口后写成功审计；收口失败时写结果未知审计并要求人工核对。
+/// 绝不删除保留期内数据或未人工核对操作关联的备份、绝不写远端。</para>
 /// </summary>
 public sealed class RetentionService
 {
@@ -29,15 +30,20 @@ public sealed class RetentionService
     private readonly AppConfig _config;
     private readonly OperationAuditService _audit;
     private readonly BackupRefService _backup;
+    private readonly OperationJournal? _journal;
+    private readonly OperationJournal _protectionJournal;
 
     public RetentionService(
         AppConfig config,
         OperationAuditService audit,
-        BackupRefService? backup = null)
+        BackupRefService? backup = null,
+        OperationJournal? journal = null)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _audit = audit ?? throw new ArgumentNullException(nameof(audit));
         _backup = backup ?? new BackupRefService(config);
+        _journal = journal;
+        _protectionJournal = journal ?? new OperationJournal(config);
     }
 
     /// <summary>执行一次保留清理（启动后台任务与 <c>cleanupRetention</c> 命令共用）。</summary>
@@ -48,66 +54,102 @@ public sealed class RetentionService
     {
         _ = parameters;
         var stopwatch = Stopwatch.StartNew();
+        var journalEntry = _journal is null
+            ? null
+            : await _journal.BeginAsync(CleanupAction, null, null, null, null, null, null, cancellationToken)
+                .ConfigureAwait(false);
+        if (_journal is not null && journalEntry is null)
+            throw new IOException("无法写入操作日志，已停止保留清理");
 
-        var trashRemoved = CleanupTrash();
-        var deletePendingRemoved = new DeletePendingService(_config).CleanupExpired(TrashRetentionDays);
-        var createBaselinesRemoved = await CleanupCreateBaselinesAsync(cancellationToken).ConfigureAwait(false);
-        var backupRefsRemoved = 0;
+        var mutationStarted = false;
+        var closureAttempted = false;
         try
         {
-            backupRefsRemoved = await _backup
-                .CleanupExpiredAsync(_config.EffectiveBackupRetentionDays, cancellationToken)
+            using var guard = await _protectionJournal.AcquireBackupGuardAsync(cancellationToken).ConfigureAwait(false);
+            var protection = new BackupReviewService(_config, _protectionJournal)
+                .ReadUnderGuard(journalEntry?.Id).Protection;
+            cancellationToken.ThrowIfCancellationRequested();
+            mutationStarted = true;
+            var trashRemoved = CleanupTrash(protection);
+            var deletePendingRemoved = new DeletePendingService(_config).CleanupExpired(TrashRetentionDays);
+            var createBaselinesRemoved = await CleanupCreateBaselinesAsync(protection, cancellationToken).ConfigureAwait(false);
+            var backupRefsRemoved = await _backup
+                .CleanupExpiredAsync(_config.EffectiveBackupRetentionDays, protection, cancellationToken)
                 .ConfigureAwait(false);
+
+            var (auditRowsRemoved, auditJsonlRowsRemoved) = _audit.CleanupExpired();
+            stopwatch.Stop();
+
+            var result = new RetentionCleanupDto(
+                TrashRemoved: trashRemoved,
+                BackupRefsRemoved: backupRefsRemoved,
+                AuditRowsRemoved: auditRowsRemoved,
+                AuditJsonlRowsRemoved: auditJsonlRowsRemoved,
+                WorkspaceAvailable: _config.HasWorkspace);
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            closureAttempted = true;
+            if (_journal?.Complete(journalEntry, null) == false)
+            {
+                HostLog.Warn("保留清理日志收口失败，结果需人工核对");
+                if (writeAudit)
+                {
+                    _audit.Record(
+                        action: CleanupAction,
+                        componentId: null,
+                        repoType: null,
+                        state: "N/A",
+                        preHead: null,
+                        postHead: null,
+                        ok: false,
+                        errorCode: BridgeErrorCodes.ReconcileUnknown,
+                        durationMs: stopwatch.ElapsedMilliseconds,
+                        actor: Environment.UserName,
+                        requestId: Guid.NewGuid().ToString("N"),
+                        result: JournalReconciler.UnknownApplied);
+                }
+                throw new CommandException(BridgeErrorCodes.ReconcileUnknown, OperationJournal.ClosureFailureMessage);
+            }
+
+            HostLog.Info(
+                $"保留清理完成：trash={trashRemoved}/pending={deletePendingRemoved}/createBaselines={createBaselinesRemoved}（{TrashRetentionDays} 天）backupRefs={backupRefsRemoved}"
+                + $"（{_config.EffectiveBackupRetentionDays} 天）auditDb={auditRowsRemoved}/jsonl={auditJsonlRowsRemoved}"
+                + $"（{_config.EffectiveAuditRetentionDays} 天）ms={stopwatch.ElapsedMilliseconds}");
+
+            if (writeAudit)
+            {
+                _audit.Record(
+                    action: CleanupAction,
+                    componentId: null,
+                    repoType: null,
+                    state: "N/A",
+                    preHead: null,
+                    postHead: null,
+                    ok: true,
+                    errorCode: null,
+                    durationMs: stopwatch.ElapsedMilliseconds,
+                    actor: Environment.UserName,
+                    requestId: Guid.NewGuid().ToString("N"),
+                    result: "OK");
+            }
+
+            return result;
         }
-        catch (OperationCanceledException)
+        catch when (!closureAttempted)
         {
+            var closed = mutationStarted
+                ? _journal?.MarkUnknown(journalEntry)
+                : _journal?.Fail(journalEntry, BridgeErrorCodes.IoError);
+            if (closed == false && mutationStarted)
+                throw new CommandException(BridgeErrorCodes.ReconcileUnknown, OperationJournal.ClosureFailureMessage);
             throw;
         }
-        catch (Exception ex) when (ex is System.IO.IOException
-            or UnauthorizedAccessException
-            or ArgumentException
-            or InvalidOperationException)
-        {
-            HostLog.Warn($"备份 ref 保留清理失败（{ex.GetType().Name}）");
-        }
-
-        var (auditRowsRemoved, auditJsonlRowsRemoved) = _audit.CleanupExpired();
-        stopwatch.Stop();
-
-        var result = new RetentionCleanupDto(
-            TrashRemoved: trashRemoved,
-            BackupRefsRemoved: backupRefsRemoved,
-            AuditRowsRemoved: auditRowsRemoved,
-            AuditJsonlRowsRemoved: auditJsonlRowsRemoved,
-            WorkspaceAvailable: _config.HasWorkspace);
-
-        HostLog.Info(
-            $"保留清理完成：trash={trashRemoved}/pending={deletePendingRemoved}/createBaselines={createBaselinesRemoved}（{TrashRetentionDays} 天）backupRefs={backupRefsRemoved}"
-            + $"（{_config.EffectiveBackupRetentionDays} 天）auditDb={auditRowsRemoved}/jsonl={auditJsonlRowsRemoved}"
-            + $"（{_config.EffectiveAuditRetentionDays} 天）ms={stopwatch.ElapsedMilliseconds}");
-
-        if (writeAudit)
-        {
-            _audit.Record(
-                action: CleanupAction,
-                componentId: null,
-                repoType: null,
-                state: "N/A",
-                preHead: null,
-                postHead: null,
-                ok: true,
-                errorCode: null,
-                durationMs: stopwatch.ElapsedMilliseconds,
-                actor: Environment.UserName,
-                requestId: Guid.NewGuid().ToString("N"),
-                result: "OK");
-        }
-
-        return result;
     }
 
     /// <summary>AC-OP-25：清理 30 天前的 refs/baseline/create/*（仅本地，不触远端）。</summary>
-    private async Task<int> CleanupCreateBaselinesAsync(CancellationToken cancellationToken)
+    private async Task<int> CleanupCreateBaselinesAsync(
+        BackupProtectionSnapshot protection, CancellationToken cancellationToken)
     {
         if (!_config.HasWorkspace) return 0;
         var root = _config.WorkspaceRoot!;
@@ -118,7 +160,9 @@ public sealed class RetentionService
         {
             foreach (var repo in Directory.EnumerateDirectories(root))
             {
-                if (!Directory.Exists(Path.Combine(repo, ".git"))) continue;
+                if ((File.GetAttributes(repo) & FileAttributes.ReparsePoint) != 0) continue;
+                var gitPath = Path.Combine(repo, ".git");
+                if ((!Directory.Exists(gitPath) && !File.Exists(gitPath)) || protection.ProtectRefs(repo)) continue;
                 var refs = await git.RunAsync(repo, new[] { "for-each-ref", "--format=%(refname)", "refs/baseline/create" }, cancellationToken).ConfigureAwait(false);
                 if (!refs.Success) continue;
                 foreach (var reference in refs.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
@@ -137,7 +181,7 @@ public sealed class RetentionService
         }
         return removed;
     }
-    private int CleanupTrash()
+    private int CleanupTrash(BackupProtectionSnapshot protection)
     {
         if (!_config.HasWorkspace)
         {
@@ -152,7 +196,7 @@ public sealed class RetentionService
                 new RepoActionService(config: _config),
                 new GitCli(),
                 paths);
-            return batch.CleanupTrash(TrashRetentionDays);
+            return batch.CleanupTrash(TrashRetentionDays, protection);
         }
         catch (Exception ex) when (ex is ArgumentException
             or System.IO.IOException

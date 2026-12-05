@@ -76,7 +76,7 @@ public sealed class ComponentDetailService
                 DataSource: repo.DataSource,
                 ErrorCode: repo.ErrorCode,
                 Flags: repo.Flags,
-                Actions: _actions.GetAvailability(repoRef),
+                Actions: _actions.GetAvailability(repoRef, RepoActionService.IsOffline(snapshot)),
                 Ci: null));
         }
 

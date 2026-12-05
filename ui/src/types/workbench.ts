@@ -519,7 +519,7 @@ export interface BackupRefVm {
   kind: string
 }
 
-/** 离线判定结果（source=local 且存在远程错误/离线标记时 offline=true）。 */
+/** 离线判定结果：本地及远程缓存快照均检查远程错误/离线标记。 */
 export interface OfflineStateVm {
   offline: boolean
   /** 离线原因（Host error/远程错误/远程数据过期；用于顶部提示与 tooltip）。 */

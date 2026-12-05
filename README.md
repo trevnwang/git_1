@@ -191,8 +191,12 @@ artifacts/                     # 构建/发布产物（gitignored）
 
 ## 8. 安全与数据
 
+- 同一 Gitea 服务可在 `%LOCALAPPDATA%\MbdGitTool\config.json` 的 `gitea` 对象中增加 `"aliases": ["http://host-alias:3000"]`。仅填写明确可信的服务地址；别名须与 `baseUrl` 使用相同协议和服务路径，可指定不同主机及端口。保存后重启应用，设置页面保存其他配置时会保留别名。
+- 别名会扩大允许发送 Token 的服务地址范围；不要填写不可信地址。HTTP 发送 Token 仍需显式开启 `gitea.allowInsecureHttp`，并存在明文传输风险。
 - Token 使用 Windows DPAPI（CurrentUser）加密存于 `%LOCALAPPDATA%\\MbdGitTool\\token.bin`；不写日志/命令行/remote URL，config.json 中 token 为 null。
 - 删除仅本地 `.trash`（30 天）；SYNC 前写 `refs/backup/sync/*`；恢复前写 `refs/backup/restore/*`。
-- 写操作前 journal + 崩溃 reconcile；不猜测成功。
+- 写操作前 journal + 崩溃 reconcile；不猜测成功。结果未知或异常未收口的操作，其关联 `.trash`、备份 ref 和 CREATE 基线须逐项人工核对确认后才按保留期清理；清除通知、重试或到期不等于确认。
+- 若日志完整性见证缺失、损坏或不匹配，将停止启动恢复及清理；待核对记录完整性异常时也会停止核对和清理并报告错误。应恢复可靠的数据副本后再核对，不要通过删除标记绕过保护；旧数据首次建立见证前的历史截断无法自动证明。
+- 无法定位关联仓时会保守保留可能相关的备份；`.trash` 路径存在重解析点或无法安全锁定时会跳过清理。
 - 审计 `operation_log`（SQLite + JSONL）默认保留 90 天。
 - 真实数据目录：`%LOCALAPPDATA%\MbdGitTool\`（jobs/db/audit/journal）。

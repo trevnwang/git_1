@@ -5,14 +5,15 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 
 namespace MbdGitTool.Host.Services;
 
 /// <summary>
 /// M2b 作业持久化（SRS §9.7 FR-OP-08 “任务持久化，重启后不丢”；§8.1 <c>job</c>/<c>job_item</c>）。
 /// <para>落点：<c>%LOCALAPPDATA%\MbdGitTool\jobs\jobs.json</c>（<see cref="AppConfig.JobsRoot"/> 可注入）。</para>
-/// <para>形状：<c>{ version:1, jobs:[StoredJob…] }</c>；内存顺序 = 旧→新，落盘保持同序，最多保留最近
-/// <see cref="MaxJobs"/> 条（超出淘汰最旧）。写入失败只告警，不影响作业执行（与审计同一策略）。</para>
+/// <para>形状：<c>{ version:1, jobs:[StoredJob…] }</c>；旧→新，最多保留最近
+/// <see cref="MaxJobs"/> 条普通终态历史；未完成、重启中断及结果待人工核对的作业不受此限制。</para>
 /// <para>“重启不重复执行”由 <see cref="JobEngine"/> 在加载时把 PENDING/RUNNING 标 <c>INTERRUPTED</c>，不在本类做语义处理。</para>
 /// </summary>
 public sealed class JobStore
@@ -20,7 +21,7 @@ public sealed class JobStore
     /// <summary>作业文件名（固定）。</summary>
     public const string FileName = "jobs.json";
 
-    /// <summary>最多保留的 job 数（SRS FR-OP-08 任务历史；超出淘汰最旧）。</summary>
+    /// <summary>最多保留的普通终态 job 数（超出淘汰最旧）。</summary>
     public const int MaxJobs = 200;
 
     /// <summary>默认作业目录：<c>%LOCALAPPDATA%\MbdGitTool\jobs</c>（SRS 12.7 数据落点）。</summary>
@@ -63,26 +64,36 @@ public sealed class JobStore
     /// <summary>作业文件（绝对路径）。</summary>
     public string FilePath { get; }
 
-    /// <summary>读取历史作业（旧→新，最多 <see cref="MaxJobs"/> 条）；文件缺失/损坏时返回空表并告警。</summary>
+    /// <summary>读取历史作业（旧→新）；文件缺失/损坏时返回空表并告警。</summary>
     public IReadOnlyList<StoredJob> Load()
+    {
+        _ = TryLoad(out var jobs);
+        return jobs;
+    }
+
+    /// <summary>读取历史并区分空历史与读取失败，避免覆盖无法读取的记录。</summary>
+    public bool TryLoad(out IReadOnlyList<StoredJob> jobs)
     {
         lock (_sync)
         {
             try
             {
-                if (!File.Exists(FilePath))
-                {
-                    return Array.Empty<StoredJob>();
-                }
-
                 var json = File.ReadAllText(FilePath, Encoding.UTF8);
                 var file = JsonSerializer.Deserialize<StoreFile>(json, JsonOptions);
                 if (file?.Jobs is null)
                 {
-                    return Array.Empty<StoredJob>();
+                    HostLog.Warn("作业历史格式无效，拒绝覆盖");
+                    jobs = Array.Empty<StoredJob>();
+                    return false;
                 }
 
-                return Trim(file.Jobs);
+                jobs = Trim(file.Jobs);
+                return true;
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                jobs = Array.Empty<StoredJob>();
+                return true;
             }
             catch (Exception ex) when (ex is IOException
                 or UnauthorizedAccessException
@@ -91,13 +102,17 @@ public sealed class JobStore
                 or ArgumentException)
             {
                 HostLog.Warn($"作业历史读取失败（{ex.GetType().Name}）：{FilePath}");
-                return Array.Empty<StoredJob>();
+                jobs = Array.Empty<StoredJob>();
+                return false;
             }
         }
     }
 
-    /// <summary>落盘作业表（旧→新；自动截断到最近 <see cref="MaxJobs"/> 条）。失败仅告警。</summary>
-    public void Save(IReadOnlyList<StoredJob> jobs)
+    /// <summary>落盘作业表（旧→新；普通终态历史最多保留最近 <see cref="MaxJobs"/> 条）。失败仅告警。</summary>
+    public void Save(IReadOnlyList<StoredJob> jobs) => TrySave(jobs);
+
+    /// <summary>Persists the job table and reports whether the replacement can safely read it.</summary>
+    public bool TrySave(IReadOnlyList<StoredJob> jobs)
     {
         ArgumentNullException.ThrowIfNull(jobs);
 
@@ -110,7 +125,7 @@ public sealed class JobStore
         catch (Exception ex) when (ex is JsonException or NotSupportedException)
         {
             HostLog.Warn($"作业历史序列化失败（{ex.GetType().Name}）");
-            return;
+            return false;
         }
 
         lock (_sync)
@@ -121,19 +136,37 @@ public sealed class JobStore
                 Directory.CreateDirectory(DirectoryPath);
                 tempPath = FilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 File.WriteAllText(tempPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-                File.Move(tempPath, FilePath, overwrite: true);
+                for (var attempt = 0; ; attempt++)
+                {
+                    try
+                    {
+                        File.Move(tempPath, FilePath, overwrite: true);
+                        break;
+                    }
+                    catch (Exception ex) when (attempt < 9 && IsTransientFileLock(ex))
+                    {
+                        Thread.Sleep(25);
+                    }
+                }
+                return true;
             }
             catch (Exception ex) when (ex is IOException
                 or UnauthorizedAccessException
                 or NotSupportedException
                 or ArgumentException)
             {
-                // 持久化失败不阻断作业；下次状态变化会重试写入。
+                // 调用方决定是否阻断或在下次状态变化时重试。
                 HostLog.Warn($"作业历史写入失败（{ex.GetType().Name}）：{FilePath}");
                 TryDelete(tempPath);
+                return false;
             }
         }
     }
+
+    private static bool IsTransientFileLock(Exception exception) =>
+        OperatingSystem.IsWindows()
+        && (exception is IOException or UnauthorizedAccessException)
+        && (exception.HResult & 0xFFFF) is 5 or 32 or 33;
 
     private static IReadOnlyList<StoredJob> Trim(IReadOnlyList<StoredJob> jobs)
     {
@@ -142,8 +175,49 @@ public sealed class JobStore
             return jobs;
         }
 
-        return jobs.Skip(jobs.Count - MaxJobs).ToList();
+        var retained = new List<StoredJob>(jobs.Count);
+        var ordinaryCount = 0;
+        for (var index = jobs.Count - 1; index >= 0; index--)
+        {
+            var job = jobs[index];
+            var items = (job.Items ?? Array.Empty<StoredJobItem>())
+                .Select(item => (item.State, item.StartedAt, item.ErrorCode, item.Message));
+            if (job.RecoveryNotificationPending || MustRetain(job.State, job.PreserveOnRestart, items, job.Kind)
+                || ordinaryCount++ < MaxJobs)
+                retained.Add(job);
+        }
+
+        retained.Reverse();
+        return retained;
     }
+
+    internal static bool MustRetain(
+        string? state,
+        bool preserveOnRestart,
+        IEnumerable<(string State, string? StartedAt, string? ErrorCode, string? Message)> items,
+        string? kind)
+    {
+        if (preserveOnRestart || state is not (JobStates.Partial or JobStates.Success or JobStates.Failed
+                or JobStates.Canceled or JobStates.Preview))
+            return true;
+
+        foreach (var item in items)
+        {
+            if (item.State is JobItemStates.Pending or JobItemStates.Running
+                || JobEngine.RequiresOutcomeConfirmation(item.State, item.StartedAt, item.ErrorCode, item.Message))
+                return true;
+            if (item.State == JobItemStates.Failed && BackupReviewService.MayCreateBackup(kind))
+                return true;
+            if (state == JobStates.Canceled && IsRestartMessage(item.Message))
+                return true;
+        }
+        return false;
+    }
+
+    internal static bool IsRestartMessage(string? message) =>
+        message is not null && (message.Contains("进程重启", StringComparison.Ordinal)
+            || message.Contains("应用重启", StringComparison.Ordinal)
+            || message.Contains("宿主关闭", StringComparison.Ordinal));
 
     private static void TryDelete(string? path)
     {
@@ -185,7 +259,10 @@ public sealed record StoredJob(
     string? Actor,
     string? RequestId,
     bool DryRun = false,
-    bool CancelRequested = false);
+    bool CancelRequested = false,
+    string? SourceWorkspaceRoot = null,
+    bool PreserveOnRestart = false,
+    bool RecoveryNotificationPending = false);
 
 /// <summary>持久化的 job_item 行（逐仓结果）；<c>Preview</c> 仅 dryRun 作业为 true。</summary>
 public sealed record StoredJobItem(
@@ -202,7 +279,16 @@ public sealed record StoredJobItem(
     string? BackupRef,
     bool Preview = false,
     string? ExpectHead = null,
-    string? BaselineRef = null);
+    string? BaselineRef = null,
+    StoredPullPlan? PullPlan = null);
+
+public sealed record StoredPullPlan(
+    string LocalPath,
+    string Branch,
+    string LocalHead,
+    string RemoteHead,
+    string Strategy,
+    string? OriginHash = null);
 
 /// <summary>批量作业参数（runBatch.args 的解析结果；持久化以便重启后“仅重试失败项”仍可执行）。</summary>
 public sealed record StoredJobArguments(

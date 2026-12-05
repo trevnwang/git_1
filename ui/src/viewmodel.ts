@@ -625,7 +625,7 @@ export const ACTION_LABEL: Record<RepoAction, string> = {
 }
 
 export const ACTION_TITLE: Record<RepoAction, string> = {
-  PULL: '快进拉取（--ff-only）',
+  PULL: '预检拉取；分叉时选择 Merge 或 Rebase',
   FETCH: '拉取远程引用，不作合并',
   CHKOUT: '检出分支 / Tag',
   COMMIT: '提交已暂存改动',
@@ -666,7 +666,7 @@ const ACTION_ERROR_MAP: Record<string, ActionErrorMeta> = {
   },
   E_GIT_NON_FF: {
     message: '非快进合并被拒绝',
-    hint: '请先 FETCH，再手动 Merge/Rebase；PULL 仅支持 --ff-only',
+    hint: '重新预检 PULL，并为分叉仓选择 Merge 或 Rebase',
   },
   E_GIT_FAILED: {
     message: 'Git 执行失败',
@@ -812,7 +812,7 @@ export const BATCH_ACTIONS: readonly BatchActionDef[] = [
     kind: 'PULL',
     label: '批量 PULL',
     icon: '↓',
-    title: 'PULL：四仓拉取并快进合并（本地有改动/分叉则失败，需确认）→ 任务中心',
+    title: 'PULL：预检四仓，分叉时选择 Merge 或 Rebase → 任务中心',
     implemented: true,
   },
   {

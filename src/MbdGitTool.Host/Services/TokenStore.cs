@@ -1,13 +1,14 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace MbdGitTool.Host.Services;
 
 /// <summary>
-/// v1.0：Token 本地加密存储（Windows DPAPI，CurrentUser）。
-/// 配置文件不落明文 Token；仅保存加密后的 token.bin。
+/// Token 本地加密（Windows DPAPI，CurrentUser），并兼容读取旧版 token.bin。
+/// 新配置在同一原子替换的文件中保存服务器地址和加密 Token。
 /// </summary>
 public static class TokenStore
 {
@@ -36,6 +37,105 @@ public static class TokenStore
         "MbdGitTool");
 
     private static string FilePath => Path.Combine(DirectoryPath, FileName);
+
+    internal static string LegacyPathForConfig(string configPath) =>
+        Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configPath))!, FileName);
+
+    internal static string? LoadForConfig(string configPath)
+    {
+        try
+        {
+            var path = LegacyPathForConfig(configPath);
+            return File.Exists(path) ? Unprotect(Convert.ToBase64String(File.ReadAllBytes(path))) : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    internal static bool DeleteLegacyForConfig(string configPath)
+    {
+        try
+        {
+            File.Delete(LegacyPathForConfig(configPath));
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    internal static string? Protect(string token)
+    {
+        var buffer = Encoding.UTF8.GetBytes(token);
+        var input = new DataBlob { Size = buffer.Length, Data = Marshal.AllocHGlobal(buffer.Length) };
+        try
+        {
+            Marshal.Copy(buffer, 0, input.Data, buffer.Length);
+            if (!CryptProtectData(ref input, "MbdGitTool PAT", IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, out var output))
+                return null;
+            try
+            {
+                var bytes = new byte[output.Size];
+                Marshal.Copy(output.Data, bytes, 0, output.Size);
+                return Convert.ToBase64String(bytes);
+            }
+            finally
+            {
+                if (output.Data != IntPtr.Zero) LocalFree(output.Data);
+            }
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return null;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(buffer);
+            Marshal.FreeHGlobal(input.Data);
+        }
+    }
+
+    internal static string? Unprotect(string protectedToken)
+    {
+        byte[] buffer;
+        try { buffer = Convert.FromBase64String(protectedToken); }
+        catch (FormatException) { return null; }
+        if (buffer.Length == 0) return null;
+
+        var input = new DataBlob { Size = buffer.Length, Data = Marshal.AllocHGlobal(buffer.Length) };
+        try
+        {
+            Marshal.Copy(buffer, 0, input.Data, buffer.Length);
+            if (!CryptUnprotectData(ref input, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, out var output))
+                return null;
+            try
+            {
+                var bytes = new byte[output.Size];
+                try
+                {
+                    Marshal.Copy(output.Data, bytes, 0, output.Size);
+                    return Encoding.UTF8.GetString(bytes);
+                }
+                finally { CryptographicOperations.ZeroMemory(bytes); }
+            }
+            finally
+            {
+                if (output.Data != IntPtr.Zero) LocalFree(output.Data);
+            }
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return null;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(buffer);
+            Marshal.FreeHGlobal(input.Data);
+        }
+    }
 
     public static string? Load()
     {

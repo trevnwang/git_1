@@ -14,7 +14,7 @@ namespace MbdGitTool.Host.Tests;
 
 /// <summary>
 /// M2 单仓真实操作（本地 bare remote + 两个 clone，无网络/无 Gitea）：
-/// FETCH / PULL(FF) / PULL 非快进 / CHKOUT / COMMIT / PUSH / 参数校验 / token 不泄漏。
+/// FETCH / 经预检的 PULL / CHKOUT / COMMIT / PUSH / 参数校验 / token 不泄漏。
 /// 每个测试独立临时目录，Dispose 清理。
 /// </summary>
 public sealed class RepoActionGitTests
@@ -40,7 +40,7 @@ public sealed class RepoActionGitTests
         Assert.Contains("\"action\":\"FETCH\"", json, StringComparison.Ordinal);
         Assert.Equal(headBefore, GitRemoteFixture.Head(fixture.CloneB));
         Assert.Equal(
-            GitRemoteFixture.Head(fixture.BarePath),
+            GitRemoteFixture.BareHead(fixture.BarePath),
             TestGit.Capture(fixture.CloneB, "rev-parse", "refs/remotes/origin/main"));
     }
 
@@ -51,9 +51,13 @@ public sealed class RepoActionGitTests
         fixture.CommitAndPushFromA("remote ahead");
         var service = new RepoActionService();
         var index = IndexFor(fixture.CloneB);
-        var remoteHead = GitRemoteFixture.Head(fixture.BarePath);
+        var remoteHead = GitRemoteFixture.BareHead(fixture.BarePath);
 
-        var result = await service.RunAsync(Params("PULL"), index, CancellationToken.None);
+        Assert.True(index.TryGetRepo("CF100A_Demo", "IMPL", out var repo));
+        var review = await service.ReviewPullAsync("CF100A_Demo", "IMPL", repo, CancellationToken.None);
+        Assert.Equal("FAST_FORWARD", review.State);
+        var result = await service.RunAsync(Params("PULL"), index, CancellationToken.None,
+            pullPlan: ReviewedPlan(review, "FF"));
 
         Assert.True(result.Ok, Describe(result));
         Assert.Equal(remoteHead, GitRemoteFixture.Head(fixture.CloneB));
@@ -61,7 +65,7 @@ public sealed class RepoActionGitTests
     }
 
     [Fact]
-    public async Task Pull_NonFastForward_ReturnsNonFfAndDoesNotMerge()
+    public async Task Pull_NonFastForward_RequiresExplicitStrategyAndDoesNotMergeDuringReview()
     {
         using var fixture = GitRemoteFixture.Create();
         // B 本地提交（未推送）→ A 再推一条 → B 分叉。
@@ -72,13 +76,12 @@ public sealed class RepoActionGitTests
         var index = IndexFor(fixture.CloneB);
         var headBefore = GitRemoteFixture.Head(fixture.CloneB);
 
-        var result = await service.RunAsync(Params("PULL"), index, CancellationToken.None);
+        Assert.True(index.TryGetRepo("CF100A_Demo", "IMPL", out var repo));
+        var review = await service.ReviewPullAsync("CF100A_Demo", "IMPL", repo, CancellationToken.None);
 
-        Assert.False(result.Ok);
-        Assert.Equal(BridgeErrorCodes.GitNonFastForward, result.Error!.Code);
+        Assert.Equal("DIVERGED", review.State);
         Assert.Equal(headBefore, GitRemoteFixture.Head(fixture.CloneB));
         Assert.Equal("0", TestGit.Capture(fixture.CloneB, "rev-list", "--count", "--merges", "HEAD"));
-        Assert.Contains("branch", result.Error.Details!.Keys);
     }
 
     [Fact]
@@ -92,18 +95,22 @@ public sealed class RepoActionGitTests
         TestGit.CommitAll(fixture.CloneA, "feature ahead of main");
         TestGit.Run(fixture.CloneA, "push", "-q", "origin", "feature");
         TestGit.Run(fixture.CloneA, "checkout", "-q", "main");
-        var featureHead = TestGit.Capture(fixture.BarePath, "rev-parse", "refs/heads/feature");
+        var featureHead = TestGit.CaptureBare(fixture.BarePath, "rev-parse", "refs/heads/feature");
 
         var service = new RepoActionService();
         var index = IndexFor(fixture.CloneB);
         var headBefore = GitRemoteFixture.Head(fixture.CloneB);
         var branchBefore = GitRemoteFixture.Branch(fixture.CloneB);
+        Assert.True(index.TryGetRepo("CF100A_Demo", "IMPL", out var repo));
+        var review = await service.ReviewPullAsync("CF100A_Demo", "IMPL", repo, CancellationToken.None);
+        Assert.Equal("FAST_FORWARD", review.State);
 
         // AC-SAFE-17：PULL 只允许当前分支，显式 branch 不同必须拒绝且零改动（不得 FF 到其它远端分支）。
         var result = await service.RunAsync(
             Params("PULL", new { branch = "feature" }),
             index,
-            CancellationToken.None);
+            CancellationToken.None,
+            pullPlan: ReviewedPlan(review, "FF"));
 
         Assert.False(result.Ok);
         Assert.Equal(BridgeErrorCodes.InvalidArgument, result.Error!.Code);
@@ -160,6 +167,24 @@ public sealed class RepoActionGitTests
     }
 
     [Fact]
+    public async Task Commit_MessageAt200Characters_Succeeds()
+    {
+        using var fixture = GitRemoteFixture.Create();
+        File.WriteAllText(Path.Combine(fixture.CloneB, "work.txt"), "work");
+        TestGit.Run(fixture.CloneB, "add", "work.txt");
+        var service = new RepoActionService();
+        var message = new string('x', 200);
+
+        var result = await service.RunAsync(
+            Params("COMMIT", new { message, confirm = true }),
+            IndexFor(fixture.CloneB),
+            CancellationToken.None);
+
+        Assert.True(result.Ok, Describe(result));
+        Assert.Equal(message, TestGit.Capture(fixture.CloneB, "log", "-1", "--pretty=%s"));
+    }
+
+    [Fact]
     public async Task Commit_UnstagedChanges_ReturnsNothingToCommit()
     {
         using var fixture = GitRemoteFixture.Create();
@@ -209,10 +234,16 @@ public sealed class RepoActionGitTests
             Params("COMMIT", new { message = "   ", confirm = true }), index, CancellationToken.None);
         Assert.Equal(BridgeErrorCodes.InvalidArgument, blank.Error!.Code);
 
+        File.WriteAllText(Path.Combine(fixture.CloneB, "work.txt"), "work");
+        TestGit.Run(fixture.CloneB, "add", "work.txt");
+        var headBefore = GitRemoteFixture.Head(fixture.CloneB);
         var tooLong = await service.RunAsync(
-            Params("COMMIT", new { message = new string('x', 2001) }), index, CancellationToken.None);
+            Params("COMMIT", new { message = new string('x', 201), confirm = true }), index, CancellationToken.None);
+        Assert.False(tooLong.Ok);
         Assert.Equal(BridgeErrorCodes.InvalidArgument, tooLong.Error!.Code);
         Assert.Equal("message", tooLong.Error.Details!["field"]);
+        Assert.Equal(headBefore, GitRemoteFixture.Head(fixture.CloneB));
+        Assert.Equal("work.txt", TestGit.Capture(fixture.CloneB, "diff", "--cached", "--name-only"));
     }
 
     [Fact]
@@ -309,7 +340,7 @@ public sealed class RepoActionGitTests
         var result = await service.RunAsync(Params("PUSH", new { confirm = true }), index, CancellationToken.None);
 
         Assert.True(result.Ok, Describe(result));
-        Assert.Equal(head, GitRemoteFixture.Head(fixture.BarePath));
+        Assert.Equal(head, GitRemoteFixture.BareHead(fixture.BarePath));
     }
 
     [Fact]
@@ -342,13 +373,13 @@ public sealed class RepoActionGitTests
         using var fixture = GitRemoteFixture.Create();
         var service = new RepoActionService(giteaToken: TestToken);
         var index = IndexFor(fixture.CloneB);
-        var remoteHead = GitRemoteFixture.Head(fixture.BarePath);
+        var remoteHead = GitRemoteFixture.BareHead(fixture.BarePath);
 
         var fetch = await service.RunAsync(Params("FETCH"), index, CancellationToken.None);
         Assert.False(fetch.Ok);
         Assert.Equal(BridgeErrorCodes.GiteaConfigInvalid, fetch.Error!.Code);
         AssertNoToken(Serialize(fetch));
-        Assert.Equal(remoteHead, GitRemoteFixture.Head(fixture.BarePath));
+        Assert.Equal(remoteHead, GitRemoteFixture.BareHead(fixture.BarePath));
 
         // origin 指向不存在的仓库：仍应在配置 fail-closed 阶段拒绝（不启动网络 git）。
         TestGit.Run(
@@ -375,7 +406,7 @@ public sealed class RepoActionGitTests
         };
         var service = new RepoActionService(config: config);
         var index = IndexFor(fixture.CloneB);
-        var remoteHead = GitRemoteFixture.Head(fixture.BarePath);
+        var remoteHead = GitRemoteFixture.BareHead(fixture.BarePath);
 
         var fetch = await service.RunAsync(Params("FETCH"), index, CancellationToken.None);
 
@@ -383,7 +414,7 @@ public sealed class RepoActionGitTests
         Assert.Equal(BridgeErrorCodes.CredentialScope, fetch.Error!.Code);
         Assert.Contains("failedFields", fetch.Error.Details!.Keys);
         AssertNoToken(Serialize(fetch));
-        Assert.Equal(remoteHead, GitRemoteFixture.Head(fixture.BarePath));
+        Assert.Equal(remoteHead, GitRemoteFixture.BareHead(fixture.BarePath));
     }
 
     [Fact]
@@ -454,6 +485,9 @@ public sealed class RepoActionGitTests
         Assert.Contains(results, result => result.Ok);
         Assert.DoesNotContain(results, result => result.Error?.Code == BridgeErrorCodes.GitFailed);
     }
+
+    private static StoredPullPlan ReviewedPlan(PullPreflightItem review, string strategy) =>
+        new(review.LocalPath!, review.Branch!, review.LocalHead!, review.RemoteHead!, strategy, review.OriginHash);
 
     private static RunRepoActionParams Params(string action, object? args = null)
     {

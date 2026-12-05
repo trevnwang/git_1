@@ -64,7 +64,7 @@ public sealed class M2b2EmptyPushTests
         Assert.Contains("upstream", json, StringComparison.Ordinal);
         Assert.Contains("\"message\"", json, StringComparison.Ordinal);
         Assert.Equal("origin/main", TestGit.Capture(repo, "rev-parse", "--abbrev-ref", "@{upstream}"));
-        Assert.Equal(head, TestGit.Capture(bare, "rev-parse", "refs/heads/main"));
+        Assert.Equal(head, TestGit.CaptureBare(bare, "rev-parse", "refs/heads/main"));
     }
 
     [Fact]
@@ -90,7 +90,7 @@ public sealed class M2b2EmptyPushTests
         Assert.False(result.Ok);
         Assert.Equal(BridgeErrorCodes.RefNotFound, result.Error!.Code);
         Assert.True(result.Error.Details!.ContainsKey("requiresCommit"));
-        Assert.Equal(string.Empty, TestGit.Capture(bare, "for-each-ref", "--format=%(refname)"));
+        Assert.Equal(string.Empty, TestGit.CaptureBare(bare, "for-each-ref", "--format=%(refname)"));
     }
 
     [Fact]
@@ -118,7 +118,7 @@ public sealed class M2b2EmptyPushTests
 
         Assert.True(result.Ok, Describe(result));
         Assert.Equal("origin/main", TestGit.Capture(repo, "rev-parse", "--abbrev-ref", "@{upstream}"));
-        Assert.Equal(head, TestGit.Capture(bare, "rev-parse", "refs/heads/main"));
+        Assert.Equal(head, TestGit.CaptureBare(bare, "rev-parse", "refs/heads/main"));
     }
 
     private static RunRepoActionParams Params(string action, object? args = null)

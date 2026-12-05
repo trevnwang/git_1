@@ -60,6 +60,8 @@ public class GitCli
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDirectory);
         ArgumentNullException.ThrowIfNull(arguments);
+        if (cancellationToken.IsCancellationRequested)
+            return GitResult.Cancelled();
 
 #if DEBUG
         // 故障注入（冻结规格 §16.6）：仅 Debug/Test 构建；Release 忽略。
@@ -131,34 +133,39 @@ public class GitCli
             }
         }
 
-        using var process = new Process { StartInfo = startInfo };
+        WindowsJobProcess process;
         try
         {
-            if (!process.Start())
-            {
-                return GitResult.Fail("git 进程启动失败");
-            }
+            process = WindowsJobProcess.Start(startInfo);
         }
-        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or ArgumentException or System.IO.IOException)
         {
             return GitResult.Fail($"git 不可用：{ex.Message}");
         }
 
+        using var processRegistration = GitProcessRegistry.TrackOwned(process);
         using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutSource.CancelAfter(timeout ?? DefaultTimeout);
 
         var stdoutTask = process.StandardOutput.ReadToEndAsync(timeoutSource.Token);
         var stderrTask = process.StandardError.ReadToEndAsync(timeoutSource.Token);
 
+        int exitCode;
         try
         {
-            await process.WaitForExitAsync(timeoutSource.Token).ConfigureAwait(false);
+            exitCode = await process.WaitForExitAsync(timeoutSource.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
-            KillProcessTree(process);
+            process.Terminate();
             await DrainAsync(stdoutTask, stderrTask).ConfigureAwait(false);
             return cancellationToken.IsCancellationRequested ? GitResult.Cancelled() : GitResult.Timeout();
+        }
+        catch (Win32Exception ex)
+        {
+            process.Terminate();
+            await DrainAsync(stdoutTask, stderrTask).ConfigureAwait(false);
+            return GitResult.Fail($"git 进程状态不可用：{ex.Message}");
         }
 
         string stdout;
@@ -170,26 +177,11 @@ public class GitCli
         }
         catch (OperationCanceledException)
         {
-            KillProcessTree(process);
+            process.Terminate();
             return cancellationToken.IsCancellationRequested ? GitResult.Cancelled() : GitResult.Timeout();
         }
 
-        return new GitResult(process.ExitCode, stdout, stderr);
-    }
-
-    private static void KillProcessTree(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-        }
-        catch
-        {
-            // 进程可能已退出；杀进程失败不影响返回失败结果。
-        }
+        return new GitResult(exitCode, stdout, stderr);
     }
 
     private static async Task DrainAsync(Task<string> stdoutTask, Task<string> stderrTask)

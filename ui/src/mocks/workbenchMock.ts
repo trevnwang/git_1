@@ -665,7 +665,7 @@ const MOCK_HOST_ACTIONS_FIXTURE: Record<string, string> = {
   DIRTY: 'NYCYY',
   AHEAD: 'NYCNY',
   BEHIND: 'YYCNN',
-  DIVERGED: 'NYCNN',
+  DIVERGED: 'YYCNN',
   DETACHED_TAG: 'NYCNN',
   DETACHED_COMMIT: 'NYCNN',
   NO_UPSTREAM: 'NYNNY',
@@ -674,7 +674,7 @@ const MOCK_HOST_ACTIONS_FIXTURE: Record<string, string> = {
   IN_PROGRESS: 'NNNNN',
   INVALID: 'NNNNN',
   MISSING: 'NNNNN',
-  UNKNOWN: 'NYNNN',
+  UNKNOWN: 'NYCYN',
 }
 
 /** Host `RepoActionService.DisabledReason` 的 Mock 同构（仅用于 tooltip 文案自测）。 */

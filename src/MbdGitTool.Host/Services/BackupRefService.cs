@@ -21,8 +21,8 @@ namespace MbdGitTool.Host.Services;
 /// 新格式的来源分支必须等于当前分支（不一致 <c>E_ACTION_NOT_ALLOWED</c> 且零写）、工作区无 tracked/untracked/ignored 改动）
 /// → 把当前 HEAD 备份到 <c>refs/backup/restore/&lt;ts&gt;/&lt;TYPE&gt;</c> → <c>reset --hard &lt;ref&gt;</c>；
 /// 任一步失败即停止且不 reset，可重试；仅本地 git 写，不触碰远端。</para>
-/// <para>③ 保留清理：只删除本地 <c>refs/backup/sync/*</c> 中超期 ref（默认 30 天；<c>backup.retentionDays</c>），
-/// 按 ref 时间戳同时覆盖新旧两种格式；<c>update-ref -d</c>，不触碰远端、不删 <c>refs/backup/restore/*</c> 安全备份。</para>
+/// <para>③ 保留清理：按时间戳清理本地 <c>refs/backup/sync/*</c> 和 <c>refs/backup/restore/*</c> 超期 ref；
+/// 待人工核对的操作关联的备份不删除，且不触碰远端。</para>
 /// <para><b>安全</b>：git 参数一律 <c>ArgumentList</c>；不注入凭据（无网络动作）、错误/响应不含 token；
 /// 恢复前加 per-repo 锁（与单仓五键/批量作业互斥）。</para>
 /// </summary>
@@ -43,12 +43,14 @@ public sealed class BackupRefService
     private static readonly TimeSpan WriteTimeout = TimeSpan.FromSeconds(60);
 
     private readonly GitCli _git;
+    private readonly AppConfig _config;
     private readonly string? _workspaceRoot;
     private readonly OperationJournal? _journal;
 
     public BackupRefService(AppConfig? config = null, GitCli? git = null, OperationJournal? journal = null)
     {
         _git = git ?? new GitCli();
+        _config = config ?? new AppConfig();
         _workspaceRoot = config?.WorkspaceRoot;
         _journal = journal;
     }
@@ -115,7 +117,8 @@ public sealed class BackupRefService
     /// <c>restoreBackupRef</c>（FR-OP-11/AC-OP-30；M2b-2b ADR D-026 P1-2）：校验 + 安全备份 + <c>reset --hard</c>。
     /// <para>新格式（携带来源分支）：来源分支 ≠ 当前分支 → <c>E_ACTION_NOT_ALLOWED</c>，零写；
     /// 旧格式（<c>Branch=null</c>）：允许恢复，但响应 message 标注“旧备份无分支身份，请确认当前分支”；</para>
-    /// <para>返回结果（<paramref name="error"/> 非 null 表示失败，且失败时保证未执行 reset/未丢数据）。</para>
+    /// <para>返回的 Error 非 null 表示未能确认成功；写入中断或日志收口失败时
+    /// reset 可能已经执行，必须人工核对。</para>
     /// </summary>
     public async Task<(RestoreBackupRefResultDto? Result, BridgeError? Error)> RestoreAsync(
         string? localPath,
@@ -189,6 +192,9 @@ public sealed class BackupRefService
         using var lease = await RepoActionService
             .AcquireRepoLockAsync(path, cancellationToken)
             .ConfigureAwait(false);
+        var protectionJournal = _journal ?? new OperationJournal(_config);
+        using var protectionGuard = await protectionJournal
+            .AcquireBackupGuardAsync(cancellationToken).ConfigureAwait(false);
 
         // 1) ref 必须存在且解析为 commit（禁止“假成功”）。
         var verify = await _git
@@ -274,66 +280,107 @@ public sealed class BackupRefService
             .ConfigureAwait(false);
         var preHead = preHeadResult.Success ? preHeadResult.TrimmedStdout : null;
         // M2b-2b FR-SAFE-04：restore 的 reset 也是写操作，写前 journal STARTED。
-        var journalEntry = _journal?.Begin("RESTORE_BACKUP", null, normalizedType, preHead, path);
+        var journalEntry = _journal?.BeginUnderGuard("RESTORE_BACKUP", null, normalizedType, preHead, path);
+        if (_journal is not null && journalEntry is null)
+            return (null, new BridgeError(BridgeErrorCodes.IoError, "无法写入操作日志，已停止恢复；请检查日志目录权限和磁盘空间"));
+        if (_journal is not null) protectionGuard.Dispose();
         string? safetyRef = null;
-        if (preHead is not null)
+        try
         {
-            var safetyStamp = DateTime.UtcNow.ToString("yyyyMMddHHmmssfff", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N")[..8];
-            safetyRef = RestoreRefPrefix + safetyStamp + "/" + normalizedType;
-            var updateSafety = await _git
-                .RunAsync(path, new[] { "update-ref", safetyRef, preHead }, cancellationToken, WriteTimeout)
-                .ConfigureAwait(false);
-            if (!updateSafety.Success)
+            if (preHead is not null)
             {
-                _journal?.Fail(journalEntry, BridgeErrorCodes.GitFailed);
-                return (null, GitFailure(
-                    "创建恢复前安全备份 ref 失败；已拒绝 reset，工作区未改动",
-                    updateSafety));
+                var safetyStamp = DateTime.UtcNow.ToString("yyyyMMddHHmmssfff", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N")[..8];
+                safetyRef = RestoreRefPrefix + safetyStamp + "/" + normalizedType;
+                var updateSafety = await _git
+                    .RunAsync(path, new[] { "update-ref", safetyRef, preHead }, cancellationToken, WriteTimeout)
+                    .ConfigureAwait(false);
+                if (!updateSafety.Success)
+                {
+                    if (updateSafety.Canceled || updateSafety.TimedOut)
+                    {
+                        if (_journal?.MarkUnknown(journalEntry) == false)
+                            return (null, new BridgeError(BridgeErrorCodes.ReconcileUnknown, OperationJournal.ClosureFailureMessage));
+                        return (null, GitFailure(
+                            "恢复前安全备份结果未知；未执行 reset，请先人工核对仓库引用",
+                            updateSafety, retryable: false));
+                    }
+
+                    if (_journal?.Fail(journalEntry, BridgeErrorCodes.GitFailed) == false)
+                        return (null, new BridgeError(BridgeErrorCodes.ReconcileUnknown, OperationJournal.ClosureFailureMessage));
+                    return (null, GitFailure(
+                        "创建恢复前安全备份 ref 失败；已拒绝 reset，工作区未改动",
+                        updateSafety));
+                }
             }
-        }
 
-        // 4) reset --hard <ref>（不 force 推送/不触远端；失败保留安全备份可重试）。
-        var reset = await _git
-            .RunAsync(path, new[] { "reset", "--hard", refText }, cancellationToken, WriteTimeout)
-            .ConfigureAwait(false);
-        if (!reset.Success)
+            // 4) reset --hard <ref>（不 force 推送/不触远端）。
+            var reset = await _git
+                .RunAsync(path, new[] { "reset", "--hard", refText }, cancellationToken, WriteTimeout)
+                .ConfigureAwait(false);
+            if (!reset.Success)
+            {
+                if (_journal?.MarkUnknown(journalEntry) == false)
+                    return (null, new BridgeError(BridgeErrorCodes.ReconcileUnknown, OperationJournal.ClosureFailureMessage));
+                return (null, GitFailure(
+                    "reset --hard 未能确认结果；恢复前安全备份已保留，请先人工核对工作区",
+                    reset, retryable: false));
+            }
+
+            var postHeadResult = await _git
+                .RunAsync(path, new[] { "rev-parse", "--verify", "--quiet", "HEAD" }, cancellationToken)
+                .ConfigureAwait(false);
+            if (!postHeadResult.Success)
+            {
+                if (_journal?.MarkUnknown(journalEntry) == false)
+                    return (null, new BridgeError(BridgeErrorCodes.ReconcileUnknown, OperationJournal.ClosureFailureMessage));
+                return (null, GitFailure(
+                    "reset 已执行但无法确认恢复结果；请先人工核对工作区",
+                    postHeadResult, retryable: false));
+            }
+
+            if (_journal is not null) cancellationToken.ThrowIfCancellationRequested();
+            var postHead = postHeadResult.TrimmedStdout;
+            if (_journal?.Complete(journalEntry, postHead) == false)
+                return (null, new BridgeError(BridgeErrorCodes.ReconcileUnknown, OperationJournal.ClosureFailureMessage));
+
+            HostLog.Info(
+                $"restoreBackupRef 完成：ref={refText} {normalizedType} format={refFormat}"
+                + $" branch={refBranch ?? "<legacy>"} current={currentBranch ?? "<detached>"}"
+                + $" pre={preHead ?? "<none>"} post={postHead ?? "<none>"}");
+
+            // M2b-2b：旧格式（Branch=null）无分支身份，允许恢复但必须在响应 message 明确提示用户确认当前分支。
+            var identityNote = refFormat == BackupRefFormats.Legacy || refBranch is null
+                ? "；注意：旧备份无分支身份，请确认当前分支"
+                    + "（" + (currentBranch ?? "detached HEAD") + "）"
+                : "；备份来源分支：" + refBranch + "（与当前分支一致）";
+
+            return (new RestoreBackupRefResultDto(
+                Restored: true,
+                Ref: refText,
+                SafetyRef: safetyRef,
+                PreHead: preHead,
+                PostHead: postHead,
+                Message: "已从备份 ref 恢复（reset --hard）；恢复前 HEAD 已备份到 "
+                    + (safetyRef ?? "<空仓无 HEAD>") + "，仅本地生效、远端未改动"
+                    + identityNote), null);
+        }
+        catch (OperationCanceledException)
         {
-            _journal?.Fail(journalEntry, BridgeErrorCodes.GitFailed);
-            return (null, GitFailure(
-                "reset --hard 失败；未改动远端，恢复前安全备份已保留，可重试",
-                reset));
+            if (_journal?.MarkUnknown(journalEntry) == false)
+                return (null, new BridgeError(
+                    BridgeErrorCodes.ReconcileUnknown, "已取消；" + OperationJournal.ClosureFailureMessage));
+            throw;
         }
-
-        var postHeadResult = await _git
-            .RunAsync(path, new[] { "rev-parse", "--verify", "--quiet", "HEAD" }, cancellationToken)
-            .ConfigureAwait(false);
-        var postHead = postHeadResult.Success ? postHeadResult.TrimmedStdout : null;
-        _journal?.Complete(journalEntry, postHead);
-
-        HostLog.Info(
-            $"restoreBackupRef 完成：ref={refText} {normalizedType} format={refFormat}"
-            + $" branch={refBranch ?? "<legacy>"} current={currentBranch ?? "<detached>"}"
-            + $" pre={preHead ?? "<none>"} post={postHead ?? "<none>"}");
-
-        // M2b-2b：旧格式（Branch=null）无分支身份，允许恢复但必须在响应 message 明确提示用户确认当前分支。
-        var identityNote = refFormat == BackupRefFormats.Legacy || refBranch is null
-            ? "；注意：旧备份无分支身份，请确认当前分支"
-                + "（" + (currentBranch ?? "detached HEAD") + "）"
-            : "；备份来源分支：" + refBranch + "（与当前分支一致）";
-
-        return (new RestoreBackupRefResultDto(
-            Restored: true,
-            Ref: refText,
-            SafetyRef: safetyRef,
-            PreHead: preHead,
-            PostHead: postHead,
-            Message: "已从备份 ref 恢复（reset --hard）；恢复前 HEAD 已备份到 "
-                + (safetyRef ?? "<空仓无 HEAD>") + "，仅本地生效、远端未改动"
-                + identityNote), null);
+        catch
+        {
+            if (_journal?.MarkUnknown(journalEntry) == false)
+                return (null, new BridgeError(BridgeErrorCodes.ReconcileUnknown, OperationJournal.ClosureFailureMessage));
+            throw;
+        }
     }
 
     /// <summary>
-    /// 保留清理：删除工作区内各本地仓 <c>refs/backup/sync/*</c> 中超过
+    /// 保留清理：删除工作区内各本地仓 <c>refs/backup/sync/*</c> 和 <c>refs/backup/restore/*</c> 中超过
     /// <paramref name="retentionDays"/> 天的 ref（只删本地 ref，不触远端）。
     /// <para>按 ref 的 UTC 时间戳判断，同时覆盖旧格式（<c>&lt;ts&gt;/&lt;TYPE&gt;</c>）与新格式
     /// （<c>&lt;ts&gt;/&lt;branch&gt;/&lt;TYPE&gt;</c>）；保留期不变。</para>
@@ -342,6 +389,18 @@ public sealed class BackupRefService
     public async Task<int> CleanupExpiredAsync(
         int retentionDays,
         CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(_workspaceRoot) || !Directory.Exists(_workspaceRoot)) return 0;
+        var journal = _journal ?? new OperationJournal(_config);
+        using var guard = await journal.AcquireBackupGuardAsync(cancellationToken).ConfigureAwait(false);
+        var protection = new BackupReviewService(_config, journal).ReadUnderGuard().Protection;
+        return await CleanupExpiredAsync(retentionDays, protection, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task<int> CleanupExpiredAsync(
+        int retentionDays,
+        BackupProtectionSnapshot protection,
+        CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(_workspaceRoot) || !Directory.Exists(_workspaceRoot))
         {
@@ -355,7 +414,8 @@ public sealed class BackupRefService
         foreach (var directory in EnumerateWorkspaceRepositories())
         {
             cancellationToken.ThrowIfCancellationRequested();
-            removed += await CleanupRepositoryAsync(directory, cutoff, cancellationToken).ConfigureAwait(false);
+            removed += await CleanupRepositoryAsync(
+                directory, cutoff, protection.ProtectRefs(directory), cancellationToken).ConfigureAwait(false);
         }
 
         if (removed > 0)
@@ -656,12 +716,13 @@ public sealed class BackupRefService
     private async Task<int> CleanupRepositoryAsync(
         string localPath,
         DateTime cutoffUtc,
+        bool protectedRepository,
         CancellationToken cancellationToken)
     {
         var result = await _git
             .RunAsync(localPath, new[] { "for-each-ref", "--format=%(refname)", SyncRefPrefix, RestoreRefPrefix }, cancellationToken)
             .ConfigureAwait(false);
-        if (!result.Success)
+        if (!result.Success || protectedRepository)
         {
             return 0;
         }
@@ -810,7 +871,7 @@ public sealed class BackupRefService
         return branch;
     }
 
-    private BridgeError GitFailure(string message, GitResult result)
+    private BridgeError GitFailure(string message, GitResult result, bool retryable = true)
     {
         var summary = result.Stderr.Trim();
         if (summary.Length > MaxErrorSummaryChars)
@@ -825,7 +886,7 @@ public sealed class BackupRefService
             {
                 ["exitCode"] = result.ExitCode,
                 ["stderr"] = summary,
-                ["retryable"] = true
+                ["retryable"] = retryable
             });
     }
 }

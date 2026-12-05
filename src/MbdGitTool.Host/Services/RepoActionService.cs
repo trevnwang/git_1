@@ -16,15 +16,15 @@ namespace MbdGitTool.Host.Services;
 
 /// <summary>
 /// 单仓操作（spec §6.2 矩阵 / code-plan §3.9 / SRS §7.6/§9.16 FR-ACT）。
-/// <para><b>M2</b>：<c>GetAvailability</c> 仍是矩阵唯一事实源（Enabled = MatrixAllowed，Stage=M2）；</para>
+/// <para><b>M2</b>：<c>GetAvailability</c> 是按钮可用性事实源，包含离线和 detached 安全例外；</para>
 /// <para><c>RunAsync</c> 校验（action → 仓 → 矩阵 → 确认 → 本地仓 → 凭据作用域 → CAS）后执行真实 git 单仓操作：
-/// FETCH / PULL (fetch+merge --ff-only) / CHKOUT / COMMIT / PUSH；同仓串行、异仓并发。</para>
+/// FETCH / 经预检的 PULL / CHKOUT / COMMIT / PUSH；同仓串行、异仓并发。</para>
 /// <para><b>安全（M2 P0/P1 收口）</b>：所有 git 参数走 <c>ArgumentList</c>；PAT 仅在网络动作、
-/// 且 fetch/push URL 与 <c>AppConfig.GiteaBaseUrl</c>（scheme+host+port）及 <c>/&lt;org&gt;/</c> 路径完全匹配时，
+/// 且 fetch/push URL 与配置的主地址或显式别名及 <c>/&lt;org&gt;/</c> 路径匹配时，
 /// 以 URL 作用域 <c>http.&lt;base&gt;.extraHeader</c> 环境注入；配置非法/作用域不匹配一律 fail-closed（不启动网络 git）；
 /// 不进入参数/日志/响应/错误 details（输出统一脱敏 + 截断）。http base 需显式 <c>allowInsecureHttp</c>。</para>
 /// </summary>
-public sealed class RepoActionService
+public sealed partial class RepoActionService
 {
     private static readonly string[] Actions = { "PULL", "FETCH", "CHKOUT", "COMMIT", "PUSH" };
 
@@ -38,7 +38,7 @@ public sealed class RepoActionService
     private const int MaxOutputChars = 2000;
 
     /// <summary>COMMIT message 最大字符数（任务书 M2 口径；SRS FR-ACT-03 的 200 为 UI 约束）。</summary>
-    private const int MaxCommitMessageChars = 2000;
+    private const int MaxCommitMessageChars = 200;
 
     /// <summary>提交信息展示摘要最大字符数。</summary>
     private const int MaxErrorSummaryChars = 500;
@@ -67,7 +67,7 @@ public sealed class RepoActionService
             ["DIRTY"] = "NYCYY",
             ["AHEAD"] = "NYCNY",
             ["BEHIND"] = "YYCNN",
-            ["DIVERGED"] = "NYCNN",
+            ["DIVERGED"] = "YYCNN",
             ["DETACHED_TAG"] = "NYCNN",
             ["DETACHED_COMMIT"] = "NYCNN",
             ["NO_UPSTREAM"] = "NYNNY",
@@ -76,22 +76,25 @@ public sealed class RepoActionService
             ["IN_PROGRESS"] = "NNNNN",
             ["INVALID"] = "NNNNN",
             ["MISSING"] = "NNNNN",
-            ["UNKNOWN"] = "NYNNN"
+            ["UNKNOWN"] = "NYCYN"
         };
 
     private readonly GitCli _git;
     private readonly OperationJournal? _journal;
     private readonly string? _giteaToken;
     private readonly string? _giteaBaseUrl;
+    private readonly IReadOnlyList<string> _giteaAliases;
     private readonly string? _giteaOrg;
     private readonly bool _allowInsecureHttp;
+    private readonly AppConfig _originConfig;
 
     /// <param name="git">git 调用封装（可空，默认 <see cref="GitCli"/>）。</param>
     /// <param name="giteaToken">Gitea PAT（可空；为 null 时使用 <paramref name="config"/> 中的 token）。</param>
     /// <param name="config">应用配置（提供 Gitea baseUrl/org、token 与 allowInsecureHttp）。</param>
     /// <param name="journal">
     /// M2b-2b 写前 journal（FR-SAFE-04；可空 = 不做 journal，仅供不接 Host 的独立测试/安全用例）。
-    /// 生产由 <c>HostCommandRouter</c> 注入；git 写前写 STARTED，成功写 DONE，失败/取消/异常写 FAILED。
+    /// 生产由 <c>HostCommandRouter</c> 注入；git 写前写 STARTED，确定成功/失败写 DONE/FAILED，
+    /// 取消、超时或异常记录结果未知，收口失败时要求人工核对。
     /// </param>
     public RepoActionService(
         GitCli? git = null,
@@ -104,8 +107,10 @@ public sealed class RepoActionService
         var token = giteaToken ?? config?.GiteaToken;
         _giteaToken = string.IsNullOrWhiteSpace(token) ? null : token.Trim();
         _giteaBaseUrl = config?.GiteaBaseUrl;
+        _giteaAliases = config?.GiteaAliases ?? Array.Empty<string>();
         _giteaOrg = config?.GiteaOrg;
         _allowInsecureHttp = config?.AllowInsecureHttp ?? false;
+        _originConfig = config ?? new AppConfig();
     }
 
     /// <summary>
@@ -138,12 +143,12 @@ public sealed class RepoActionService
 
 
     /// <summary>
-    /// 按仓状态给出五键可用性（固定顺序 PULL/FETCH/CHKOUT/COMMIT/PUSH；Enabled=MatrixAllowed）。
+    /// 按仓状态及离线安全例外给出五键可用性（固定顺序 PULL/FETCH/CHKOUT/COMMIT/PUSH）。
     /// <para><b>RequiresConfirm</b>（ADR AC-UI-08 / SRS §7.6 冻结）：COMMIT/PUSH 恒为 <c>true</c>（与矩阵 cell 无关），
     /// 其余动作取矩阵 <c>C</c>。<c>RunAsync</c> 据此强制 <c>args.confirm=true</c>（FR-ACT-04），
     /// 防止绕过 UI 确认条直接调用桥/Win32 写。</para>
     /// </summary>
-    public IReadOnlyList<RepoActionAvailabilityDto> GetAvailability(RepoRef repo)
+    public IReadOnlyList<RepoActionAvailabilityDto> GetAvailability(RepoRef repo, bool offline = false)
     {
         var state = NormalizeState(repo.Repo.State);
         var row = Matrix.TryGetValue(state, out var encoded) ? encoded : "NNNNN";
@@ -154,6 +159,13 @@ public sealed class RepoActionService
             var action = Actions[index];
             var cell = index < row.Length ? row[index] : 'N';
             var matrixAllowed = cell is 'Y' or 'C';
+            var detachedUnknown = action == "COMMIT" && state == "UNKNOWN" && repo.Repo.HeadSha is not null
+                && string.IsNullOrWhiteSpace(repo.Repo.Branch);
+            if (action == "COMMIT" && offline && state is ("AHEAD" or "BEHIND" or "DIVERGED")
+                && !string.IsNullOrWhiteSpace(repo.Repo.Branch))
+                matrixAllowed = true;
+            if (detachedUnknown)
+                matrixAllowed = false;
 
             // ADR AC-UI-08：RequiresConfirm = (cell == ⚠/C) ∨ action ∈ {COMMIT, PUSH}。
             // SRS §7.6 冻结 C：COMMIT/PUSH 确认标志固定，不随矩阵行变化（即使矩阵 cell 为 Y）。
@@ -166,7 +178,7 @@ public sealed class RepoActionService
             if (!matrixAllowed)
             {
                 reasonCode = "STATE_BLOCKED";
-                reason = DisabledReason(state, action);
+                reason = detachedUnknown ? "DETACHED HEAD：请先基于当前提交检出或创建分支" : DisabledReason(state, action);
             }
             else if (requiresConfirm)
             {
@@ -181,7 +193,7 @@ public sealed class RepoActionService
 
             result.Add(new RepoActionAvailabilityDto(
                 Action: action,
-                Enabled: matrixAllowed, // M2：能力开关 RepoActions=true，按矩阵启用（D-024）
+                Enabled: matrixAllowed,
                 MatrixAllowed: matrixAllowed,
                 ReasonCode: reasonCode,
                 Reason: reason,
@@ -192,12 +204,15 @@ public sealed class RepoActionService
         return result;
     }
 
+    internal static bool IsOffline(SnapshotDto? snapshot) =>
+        snapshot?.Source is "local" or "local+gitea" && !string.IsNullOrWhiteSpace(snapshot.Error);
+
     /// <summary>同步包装（兼容旧调用/单测）；消息循环请用 <see cref="RunAsync"/>。</summary>
     public CommandResult Run(RunRepoActionParams parameters, SnapshotIndex index) =>
         RunAsync(parameters, index, CancellationToken.None).GetAwaiter().GetResult();
 
     /// <summary>
-    /// 执行单仓操作（真实 git；不抛非取消异常：全部映射为 <see cref="CommandResult"/>）。
+    /// 执行单仓操作（真实 git；日志收口失败映射为结果未知，取消和其他异常保持原异常语义）。
     /// <para><paramref name="onCompleted"/>：执行结束（成功或失败/异常）时回调一次审计摘要
     /// （含 action/componentId/repoType/state/preHead/postHead/ok/errorCode/durationMs；不含 token/output），
     /// 供 <c>HostCommandRouter</c> 在返回前写审计-lite（G-P0-2/AC-OP-33）。</para>
@@ -210,7 +225,8 @@ public sealed class RepoActionService
         CancellationToken cancellationToken = default,
         Action<RepoActionExecution>? onCompleted = null,
         string? jobId = null,
-        string? jobItemId = null)
+        string? jobItemId = null,
+        StoredPullPlan? pullPlan = null)
     {
         var execution = new RepoActionExecution
         {
@@ -231,7 +247,8 @@ public sealed class RepoActionService
                     cancellationToken,
                     execution,
                     jobId,
-                    jobItemId)
+                    jobItemId,
+                    pullPlan)
                 .ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -281,7 +298,8 @@ public sealed class RepoActionService
         CancellationToken cancellationToken,
         RepoActionExecution execution,
         string? jobId,
-        string? jobItemId)
+        string? jobItemId,
+        StoredPullPlan? pullPlan)
     {
         if (parameters is null)
         {
@@ -301,6 +319,8 @@ public sealed class RepoActionService
                     ["action"] = parameters.Action
                 });
         }
+        if (pullPlan is not null && action != "PULL")
+            return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "PULL 预检计划不能用于其他操作");
 
         // 2) 仓解析。
         var resolveError = RepoResolver.TryResolve(index, parameters.ComponentId, parameters.RepoType, out var repo);
@@ -313,9 +333,10 @@ public sealed class RepoActionService
         execution.State = NormalizeState(repo.Repo.State);
         execution.PreHead = string.IsNullOrWhiteSpace(repo.Repo.HeadSha) ? null : repo.Repo.HeadSha.Trim();
 
-        // 3) §7.6 矩阵（唯一事实源）。
-        var availability = GetAvailability(repo).First(item => item.Action == action);
-        if (!availability.MatrixAllowed)
+        // 3) §7.6 矩阵及离线安全例外（与 UI/批量共用）。
+        var offline = IsOffline(index.Snapshot);
+        var availability = GetAvailability(repo, offline).First(item => item.Action == action);
+        if (!availability.MatrixAllowed && !(action == "PULL" && pullPlan is not null))
         {
             return CommandResult.Failure(
                 BridgeErrorCodes.ActionNotAllowed,
@@ -335,6 +356,9 @@ public sealed class RepoActionService
         {
             return argumentError;
         }
+        if (pullPlan is not null && arguments.Branch is not null
+            && !string.Equals(arguments.Branch, pullPlan.Branch, StringComparison.Ordinal))
+            return InvalidArgument("PULL 只能使用预检时的当前分支，请重新预检", "branch");
 
         // 5) 需确认的 cell：未带 confirm=true 一律不写（FR-ACT-04）。
         if (availability.RequiresConfirm && !arguments.Confirm)
@@ -401,7 +425,9 @@ public sealed class RepoActionService
                 execution,
                 cancellationToken,
                 jobId,
-                jobItemId)
+                jobItemId,
+                pullPlan,
+                offline)
             .ConfigureAwait(false);
     }
 
@@ -413,7 +439,9 @@ public sealed class RepoActionService
         RepoActionExecution execution,
         CancellationToken cancellationToken,
         string? jobId,
-        string? jobItemId)
+        string? jobItemId,
+        StoredPullPlan? pullPlan,
+        bool offline)
     {
         var stopwatch = Stopwatch.StartNew();
         var preHead = await ReadHeadAsync(localPath, cancellationToken).ConfigureAwait(false);
@@ -437,7 +465,7 @@ public sealed class RepoActionService
         }
 
         // M2 P1-2：写动作执行前做 CAS（快照 HEAD vs 当前 HEAD），外部改动一律拒绝且零改动。
-        if (IsWriteAction(action))
+        if (IsWriteAction(action) && pullPlan is null)
         {
             var casFailure = CheckSnapshotHead(action, repo, preHead);
             if (casFailure is not null)
@@ -449,9 +477,32 @@ public sealed class RepoActionService
             }
         }
 
+        if (action == "PULL" && pullPlan is null)
+            return CommandResult.Failure(BridgeErrorCodes.ActionNotAllowed,
+                "PULL 必须先完成预检；请重新发起 PULL 预检");
+
+        string? fetchWarning = null;
+        string? localBranch = null;
+        string? commitIndex = null;
+        if (action is "COMMIT" or "CHKOUT")
+        {
+            var safety = await CheckLocalOperationSafetyAsync(localPath, cancellationToken).ConfigureAwait(false);
+            if (safety is not null) return safety;
+            localBranch = await ReadCurrentBranchAsync(localPath, cancellationToken).ConfigureAwait(false);
+            if (action == "COMMIT" && preHead is not null && localBranch is null)
+                return CommandResult.Failure(BridgeErrorCodes.ActionNotAllowed,
+                    "当前为 detached HEAD，不能提交；请先检出或创建分支");
+            if (action == "COMMIT" && !arguments.StageAll)
+            {
+                var index = await _git.RunAsync(localPath, new[] { "ls-files", "--stage", "-z" }, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!index.Success) return MapGitFailure("COMMIT 暂存检查", index, cancellationToken);
+                commitIndex = index.Stdout;
+            }
+        }
+
         // FR-SAFE-04 / ADR D-026 M2b-2b：真实 git 写前先落 journal STARTED（含 preHead/localPath/job 关联），
-        // 成功落 DONE（postHead）、失败落 FAILED（errorCode）、取消/异常也收口；进程被杀时留下 STARTED
-        // 由启动 JournalReconciler 按当前 HEAD 判定 NOT_APPLIED/UNKNOWN_APPLIED（不猜成功）。
+        // 成功落 DONE，确定失败落 FAILED；超时、取消或异常时保守标记结果未知。
         var journalEntry = _journal?.Begin(
             action,
             repo.ComponentId,
@@ -460,9 +511,30 @@ public sealed class RepoActionService
             localPath,
             jobId,
             jobItemId);
+        if (_journal is not null && journalEntry is null)
+            return CommandResult.Failure(BridgeErrorCodes.IoError, "无法写入操作日志，已停止操作；请检查日志目录权限和磁盘空间");
 
         try
         {
+            if (action is "COMMIT" or "CHKOUT")
+            {
+                fetchWarning = await FetchForLocalOperationAsync(localPath, offline, cancellationToken).ConfigureAwait(false);
+                execution.FetchWarning = fetchWarning;
+                var currentHead = await ReadHeadAsync(localPath, cancellationToken).ConfigureAwait(false);
+                var currentBranch = await ReadCurrentBranchAsync(localPath, cancellationToken).ConfigureAwait(false);
+                var safety = !string.Equals(preHead, currentHead, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(localBranch, currentBranch, StringComparison.Ordinal)
+                    ? CommandResult.Failure(BridgeErrorCodes.ConcurrentChange, "本地分支或 HEAD 在执行前发生变化，请刷新后重试")
+                    : await CheckLocalOperationSafetyAsync(localPath, cancellationToken).ConfigureAwait(false);
+                if (safety is not null)
+                {
+                    if (_journal?.Fail(journalEntry, safety.Error?.Code ?? BridgeErrorCodes.GitFailed) == false)
+                        return CommandResult.Failure(BridgeErrorCodes.ReconcileUnknown, OperationJournal.ClosureFailureMessage);
+                    return fetchWarning is null || safety.Error is null ? safety
+                        : CommandResult.Failure(safety.Error with { Message = safety.Error.Message + "；" + fetchWarning });
+                }
+            }
+
             ActionOutcome outcome;
             switch (action)
             {
@@ -471,21 +543,22 @@ public sealed class RepoActionService
                         .ConfigureAwait(false);
                     break;
                 case "PULL":
-                    outcome = await PullAsync(localPath, arguments, credentialEnvironment, cancellationToken)
+                    outcome = await ExecuteReviewedPullAsync(localPath, pullPlan!, credentialEnvironment, cancellationToken)
                         .ConfigureAwait(false);
                     break;
                 case "CHKOUT":
                     outcome = await CheckoutAsync(localPath, arguments, cancellationToken).ConfigureAwait(false);
                     break;
                 case "COMMIT":
-                    outcome = await CommitAsync(localPath, arguments, cancellationToken).ConfigureAwait(false);
+                    outcome = await CommitAsync(localPath, arguments, commitIndex, cancellationToken).ConfigureAwait(false);
                     break;
                 case "PUSH":
                     outcome = await PushAsync(localPath, repo, arguments, credentialEnvironment, cancellationToken)
                         .ConfigureAwait(false);
                     break;
                 default:
-                    _journal?.Fail(journalEntry, BridgeErrorCodes.InvalidArgument);
+                    if (_journal?.Fail(journalEntry, BridgeErrorCodes.InvalidArgument) == false)
+                        return CommandResult.Failure(BridgeErrorCodes.ReconcileUnknown, OperationJournal.ClosureFailureMessage);
                     return CommandResult.Failure(
                         BridgeErrorCodes.InvalidArgument,
                         $"不支持的 action：{action}",
@@ -495,19 +568,35 @@ public sealed class RepoActionService
             stopwatch.Stop();
             if (outcome.Failure is not null)
             {
-                // 审计：失败动作理论上零 HEAD 改动；仍读取真实 HEAD 以记录 postHead（失败也记）。
                 execution.PostHead = await ReadHeadAsync(localPath, cancellationToken).ConfigureAwait(false) ?? preHead;
-                _journal?.Fail(journalEntry, outcome.Failure.Error?.Code ?? BridgeErrorCodes.GitFailed);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (outcome.Failure.Error is { Code: BridgeErrorCodes.Timeout } timeout)
+                {
+                    if (_journal?.MarkUnknown(journalEntry, execution.PostHead) == false)
+                        return CommandResult.Failure(BridgeErrorCodes.ReconcileUnknown, OperationJournal.ClosureFailureMessage);
+                    return CommandResult.Failure(timeout with
+                    {
+                        Message = timeout.Message + "；结果可能已部分应用，请先人工核对后再重试"
+                    });
+                }
+
+                if (_journal?.Fail(journalEntry, outcome.Failure.Error?.Code ?? BridgeErrorCodes.GitFailed) == false)
+                    return CommandResult.Failure(BridgeErrorCodes.ReconcileUnknown, OperationJournal.ClosureFailureMessage);
                 HostLog.Warn(
                     $"runRepoAction {action} {repo.ComponentId}/{repo.Repo.RepoType} ok=false "
                     + $"code={outcome.Failure.Error?.Code ?? "<none>"} ms={stopwatch.ElapsedMilliseconds}");
-                return outcome.Failure;
+                return fetchWarning is null || outcome.Failure.Error is null
+                    ? outcome.Failure
+                    : CommandResult.Failure(outcome.Failure.Error with
+                        { Message = outcome.Failure.Error.Message + "；" + fetchWarning });
             }
 
             var postHead = await ReadHeadAsync(localPath, cancellationToken).ConfigureAwait(false) ?? preHead;
             var branch = await ReadCurrentBranchAsync(localPath, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
             execution.PostHead = postHead;
-            _journal?.Complete(journalEntry, postHead);
+            if (_journal?.Complete(journalEntry, postHead) == false)
+                return CommandResult.Failure(BridgeErrorCodes.ReconcileUnknown, OperationJournal.ClosureFailureMessage);
 
             HostLog.Info(
                 $"runRepoAction {action} {repo.ComponentId}/{repo.Repo.RepoType} ok=true ms={stopwatch.ElapsedMilliseconds}");
@@ -525,19 +614,21 @@ public sealed class RepoActionService
                 stashRef = outcome.StashRef,
                 output = outcome.Output,
                 durationMs = (long)stopwatch.ElapsedMilliseconds,
-                message = outcome.Message
+                message = outcome.Message,
+                warning = fetchWarning
             });
         }
         catch (OperationCanceledException)
         {
-            // 取消 ≠ 成功：journal 收口 FAILED（不猜成功），异常语义保持原样。
-            _journal?.Fail(journalEntry, BridgeErrorCodes.Timeout);
+            if (_journal?.MarkUnknown(journalEntry) == false)
+                return CommandResult.Failure(
+                    BridgeErrorCodes.ReconcileUnknown, "已取消；" + OperationJournal.ClosureFailureMessage);
             throw;
         }
         catch
         {
-            // 未捕获异常同样收口（不留下无解释的 STARTED）；由 RunAsync 外层映射 E_INTERNAL。
-            _journal?.Fail(journalEntry, BridgeErrorCodes.Internal);
+            if (_journal?.MarkUnknown(journalEntry) == false)
+                return CommandResult.Failure(BridgeErrorCodes.ReconcileUnknown, OperationJournal.ClosureFailureMessage);
             throw;
         }
     }
@@ -562,109 +653,6 @@ public sealed class RepoActionService
         }
 
         return new ActionOutcome(null, FormatOutput(result), "FETCH 完成");
-    }
-
-    private async Task<ActionOutcome> PullAsync(
-        string localPath,
-        ActionArguments arguments,
-        IReadOnlyDictionary<string, string>? credentialEnvironment,
-        CancellationToken cancellationToken)
-    {
-        // AC-SAFE-17 / FR-ACT-03：PULL 只允许当前分支；显式 args.branch 必须等于当前 HEAD 分支，
-        // 否则拒绝且不启动任何网络 git（防止把当前分支 FF 到其它远端分支 tip）。
-        var branch = arguments.Branch;
-        var currentBranch = await ReadCurrentBranchAsync(localPath, cancellationToken).ConfigureAwait(false);
-        if (branch is null)
-        {
-            // 未指定 branch = 当前分支；detached HEAD 无法推断，要求显式参数。
-            if (currentBranch is null)
-            {
-                return new ActionOutcome(
-                    InvalidArgument("PULL 需要 branch 参数（当前 HEAD 处于 detached 状态或无法解析当前分支）", "branch"),
-                    string.Empty,
-                    string.Empty);
-            }
-
-            branch = currentBranch;
-        }
-        else if (currentBranch is null)
-        {
-            return new ActionOutcome(
-                InvalidArgument(
-                    "PULL 显式 branch 需要当前 HEAD 处于分支状态（detached HEAD 无法校验分支一致）；请先检出分支",
-                    "branch"),
-                string.Empty,
-                string.Empty);
-        }
-        else if (!string.Equals(branch, currentBranch, StringComparison.Ordinal))
-        {
-            return new ActionOutcome(
-                CommandResult.Failure(
-                    BridgeErrorCodes.InvalidArgument,
-                    $"PULL 只允许拉取当前分支：当前分支 {currentBranch}，请求 branch={branch}；已拒绝且 HEAD 不变",
-                    new Dictionary<string, object?>
-                    {
-                        ["field"] = "branch",
-                        ["expected"] = currentBranch,
-                        ["current"] = branch,
-                        ["sdkCode"] = "GIT_PULL_BRANCH_MISMATCH"
-                    }),
-                string.Empty,
-                string.Empty);
-        }
-
-        // M2 P1-1：不再用 git pull（pull 无法传 --no-overwrite-ignore），改为 fetch + merge --ff-only。
-        var fetch = await _git
-            .RunAsync(
-                localPath,
-                new[] { "fetch", "origin", branch },
-                cancellationToken,
-                NetworkTimeout,
-                credentialEnvironment)
-            .ConfigureAwait(false);
-        if (!fetch.Success)
-        {
-            return new ActionOutcome(MapGitFailure("PULL", fetch, cancellationToken), string.Empty, string.Empty);
-        }
-
-        var merge = await _git
-            .RunAsync(
-                localPath,
-                new[] { "merge", "--ff-only", "--no-overwrite-ignore", "origin/" + branch },
-                cancellationToken,
-                WriteTimeout)
-            .ConfigureAwait(false);
-        if (!merge.Success)
-        {
-            if (IsNonFastForward(merge) || IsNonFastForward(fetch))
-            {
-                return new ActionOutcome(
-                    FailWithSummary(
-                        BridgeErrorCodes.GitNonFastForward,
-                        "PULL 失败：无法快进（--ff-only），请手动 Merge/Rebase 后重试",
-                        "PULL",
-                        merge,
-                        new Dictionary<string, object?>
-                        {
-                            ["branch"] = branch,
-                            ["sdkCode"] = "GIT_NON_FAST_FORWARD"
-                        }),
-                    string.Empty,
-                    string.Empty);
-            }
-
-            if (IsOverwriteRejection(merge))
-            {
-                return new ActionOutcome(OverwriteFailure("PULL", merge), string.Empty, string.Empty);
-            }
-
-            return new ActionOutcome(MapGitFailure("PULL", merge, cancellationToken), string.Empty, string.Empty);
-        }
-
-        var output = Truncate(RedactSecrets(Combine(
-            Combine(fetch.Stdout, fetch.Stderr),
-            Combine(merge.Stdout, merge.Stderr))));
-        return new ActionOutcome(null, output, $"PULL 完成（{branch}）");
     }
 
     private async Task<ActionOutcome> CheckoutAsync(
@@ -797,6 +785,7 @@ public sealed class RepoActionService
     private async Task<ActionOutcome> CommitAsync(
         string localPath,
         ActionArguments arguments,
+        string? expectedIndex,
         CancellationToken cancellationToken)
     {
         var message = arguments.Message!;
@@ -833,6 +822,17 @@ public sealed class RepoActionService
         if (staged.ExitCode != 1)
         {
             return new ActionOutcome(MapGitFailure("COMMIT", staged, cancellationToken), string.Empty, string.Empty);
+        }
+
+        if (expectedIndex is not null)
+        {
+            var index = await _git.RunAsync(localPath, new[] { "ls-files", "--stage", "-z" }, cancellationToken)
+                .ConfigureAwait(false);
+            if (!index.Success)
+                return new ActionOutcome(MapGitFailure("COMMIT 暂存检查", index, cancellationToken), string.Empty, string.Empty);
+            if (!string.Equals(expectedIndex, index.Stdout, StringComparison.Ordinal))
+                return new ActionOutcome(CommandResult.Failure(BridgeErrorCodes.ConcurrentChange,
+                    "暂存内容在执行前发生变化，已拒绝提交；请核对后重试"), string.Empty, string.Empty);
         }
 
         var commit = await _git
@@ -989,8 +989,11 @@ public sealed class RepoActionService
         }
 
         var org = _giteaOrg!.Trim();
-        var fetchCheck = CheckUrlScope(fetchUrl.TrimmedStdout, baseUri!, org);
-        var pushCheck = CheckUrlScope(pushUrl.TrimmedStdout, baseUri!, org);
+        GiteaAliasScope.TryGetBases(baseUri!, _giteaAliases, out var bases);
+        var fetchBase = bases.FirstOrDefault(b => CheckUrlScope(fetchUrl.TrimmedStdout, b, org).Matches);
+        var pushBase = bases.FirstOrDefault(b => CheckUrlScope(pushUrl.TrimmedStdout, b, org).Matches);
+        var fetchCheck = CheckUrlScope(fetchUrl.TrimmedStdout, fetchBase ?? baseUri!, org);
+        var pushCheck = CheckUrlScope(pushUrl.TrimmedStdout, pushBase ?? baseUri!, org);
         if (!fetchCheck.Matches || !pushCheck.Matches)
         {
             var failed = new List<string>();
@@ -1007,7 +1010,7 @@ public sealed class RepoActionService
                 reason: "origin fetch URL / pushurl 与 Gitea baseUrl（scheme+host+port）或 /<org>/ 路径不一致"), null);
         }
 
-        return (null, BuildCredentialEnvironment(baseUri!, token));
+        return (null, BuildCredentialEnvironment(new[] { fetchBase!, pushBase! }, token));
     }
 
     /// <summary>
@@ -1079,6 +1082,16 @@ public sealed class RepoActionService
                 "Gitea baseUrl 不允许包含 userinfo（凭据），禁止携带 PAT 执行网络 git 操作");
         }
 
+        if (!string.IsNullOrEmpty(parsedBaseUri.Query) || !string.IsNullOrEmpty(parsedBaseUri.Fragment))
+        {
+            return GiteaConfigInvalid(action, new[] { "giteaBaseUrl" }, "Gitea baseUrl 不允许包含查询参数或片段");
+        }
+
+        if (!GiteaAliasScope.TryGetBases(parsedBaseUri, _giteaAliases, out _))
+        {
+            return GiteaConfigInvalid(action, new[] { "giteaAliases" }, "Gitea 地址别名非法，禁止携带 PAT 执行网络 git 操作");
+        }
+
         var org = _giteaOrg!.Trim();
         if (org.Length == 0
             || org.Contains('/')
@@ -1115,15 +1128,23 @@ public sealed class RepoActionService
 
     /// <summary>URL 作用域 header（仅发往 canonical base 的请求携带 Authorization；值不进日志/响应）。</summary>
     private static IReadOnlyDictionary<string, string> BuildCredentialEnvironment(Uri baseUri, string token)
+        => BuildCredentialEnvironment(new[] { baseUri }, token);
+
+    private static IReadOnlyDictionary<string, string> BuildCredentialEnvironment(IEnumerable<Uri> baseUris, string token)
     {
-        var canonicalBase = baseUri.GetLeftPart(UriPartial.Path).TrimEnd('/');
         var basic = Convert.ToBase64String(Encoding.UTF8.GetBytes(token + ":"));
-        return new Dictionary<string, string>(StringComparer.Ordinal)
+        var urls = baseUris.Select(uri => uri.GetLeftPart(UriPartial.Path).TrimEnd('/'))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var result = new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            ["GIT_CONFIG_COUNT"] = "1",
-            ["GIT_CONFIG_KEY_0"] = "http." + canonicalBase + "/.extraHeader",
-            ["GIT_CONFIG_VALUE_0"] = "Authorization: Basic " + basic
+            ["GIT_CONFIG_COUNT"] = urls.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)
         };
+        for (var i = 0; i < urls.Length; i++)
+        {
+            result["GIT_CONFIG_KEY_" + i] = "http." + urls[i] + "/.extraHeader";
+            result["GIT_CONFIG_VALUE_" + i] = "Authorization: Basic " + basic;
+        }
+        return result;
     }
 
     /// <summary>M2b：批量 CREATE/TAG 的 ref 名校验（与单仓 CHKOUT 同一套规则，返回 null 表示合法）。</summary>
@@ -1155,6 +1176,10 @@ public sealed class RepoActionService
         if (!string.IsNullOrEmpty(uri.UserInfo))
         {
             failed.Add("userinfo");
+        }
+        if (!string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment))
+        {
+            failed.Add("url");
         }
 
         var basePath = baseUri.AbsolutePath.TrimEnd('/');
@@ -1792,6 +1817,7 @@ public sealed class RepoActionService
 /// </summary>
 public sealed class RepoActionExecution
 {
+    public string? FetchWarning { get; set; }
     public string? Action { get; set; }
 
     public string? ComponentId { get; set; }

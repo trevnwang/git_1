@@ -20,6 +20,7 @@ const managementItems = computed(() => management.value.items.filter(item =>
 const configForm = ref({ workspaceRoot: '', giteaBaseUrl: '', giteaOrg: '', token: '', clearToken: false, allowInsecureHttp: false })
 const configMessage = ref('')
 const configBusy = ref(false)
+const credentialStorageHint = 'Token 使用 Windows DPAPI 按当前用户加密后保存在 config.json；明文不会写入配置文件或日志。'
 watch(() => state.hostConfig, (cfg) => {
   if (kind.value !== 'settings' || cfg.status !== 'ready') return
   configForm.value = {
@@ -44,7 +45,7 @@ async function onSaveConfig(): Promise<void> {
       allowInsecureHttp: configForm.value.allowInsecureHttp,
     })
     configMessage.value = result.message
-    if (result.ok) w.notify(result.message, 'success', 6000)
+    if (!result.cancelled) w.notify(result.message, result.ok ? (result.restarting ? 'info' : 'success') : 'error', 6000)
   } finally {
     configBusy.value = false
   }
@@ -66,7 +67,14 @@ async function onTestGitea(): Promise<void> {
   }
 }
 async function onRestartApp(): Promise<void> {
-  await w.restartApp()
+  configBusy.value = true
+  try {
+    const result = await w.restartApp()
+    configMessage.value = result.message
+    if (!result.cancelled) w.notify(result.message, result.ok ? 'info' : 'error', 6000)
+  } finally {
+    configBusy.value = false
+  }
 }
 
 // FR-CFG-01：首次配置向导（工作区 → Gitea → Token → 测试/保存）。
@@ -132,11 +140,9 @@ async function onboardingFinish(): Promise<void> {
   })
   onboardMessage.value = result.message
   onboardBusy.value = false
-  if (result.ok) {
-    w.notify(result.message, 'success', 6000)
-    await w.restartApp()
-  }
-}const bindId = ref('')
+  if (!result.cancelled) w.notify(result.message, result.ok ? (result.restarting ? 'info' : 'success') : 'error', 6000)
+}
+const bindId = ref('')
 const bindDisplay = ref('')
 async function onBindComponent(): Promise<void> {
   await w.bindComponent(bindId.value, bindDisplay.value)
@@ -307,6 +313,15 @@ watch(kind, (value) => {
         <button type="button" class="icon-btn" title="关闭（Esc）" aria-label="关闭" @click="w.closeModal()">✕</button>
       </header>
 
+      <div v-if="(kind === 'settings' || kind === 'onboarding') && state.hostConfig.status === 'error'" class="settings-section">
+        <p class="hint" role="alert" data-testid="config-load-error">配置读取失败：{{ state.hostConfig.loadError }}；未保存，请重试。</p>
+        <button type="button" class="btn" @click="w.loadHostConfig()">重新读取配置</button>
+      </div>
+      <p v-else-if="(kind === 'settings' || kind === 'onboarding') && state.hostConfig.status === 'loading'" class="hint">正在读取配置…</p>
+      <p v-else-if="(kind === 'settings' || kind === 'onboarding') && state.hostConfig.loadError" class="hint" role="alert">
+        配置提示：{{ state.hostConfig.loadError }}
+      </p>
+
       <!-- CI 流水线（CI-1 落点 / CI-9 契约） -->
       <div v-if="kind === 'ci'" class="modal-body" data-testid="ci-page">
         <nav class="breadcrumb" aria-label="面包屑">工具 / CI 流水线</nav>
@@ -344,21 +359,21 @@ ICiProvider { getLatest(componentId); getAggregate(componentId); subscribe('CI_U
         <p class="hint">第 {{ onboardStep + 1 }} / 4 步：完成工作区与 Gitea 配置后即可使用真实仓库数据。</p>
         <div v-if="onboardStep === 0" class="settings-section">
           <h3>1. 本地工作区</h3>
-          <div class="field"><label>本地根目录</label><input v-model="onboardForm.workspaceRoot" data-testid="onboarding-workspace" placeholder="例如 D:\Workspace\repos" /></div>
+          <div class="field"><label>本地根目录</label><input v-model="onboardForm.workspaceRoot" :disabled="onboardBusy || state.hostConfig.status !== 'ready'" data-testid="onboarding-workspace" placeholder="例如 D:\Workspace\repos" /></div>
           <p class="hint">工具会扫描该目录下的直接子目录，识别绑定到 Gitea 的 git 仓库。</p>
         </div>
         <div v-else-if="onboardStep === 1" class="settings-section">
           <h3>2. Gitea</h3>
-          <div class="field"><label>Gitea 地址</label><input v-model="onboardForm.giteaBaseUrl" data-testid="onboarding-gitea-url" placeholder="http://192.168.50.20:3000" /></div>
-          <div class="field"><label>组织</label><input v-model="onboardForm.giteaOrg" data-testid="onboarding-gitea-org" placeholder="RTCRepos" /></div>
+          <div class="field"><label>Gitea 地址</label><input v-model="onboardForm.giteaBaseUrl" :disabled="onboardBusy || state.hostConfig.status !== 'ready'" data-testid="onboarding-gitea-url" placeholder="http://192.168.50.20:3000" /></div>
+          <div class="field"><label>组织</label><input v-model="onboardForm.giteaOrg" :disabled="onboardBusy || state.hostConfig.status !== 'ready'" data-testid="onboarding-gitea-org" placeholder="RTCRepos" /></div>
           <p class="hint">如只需本地扫描，可把两项都留空；保存后仍可在此补充。</p>
         </div>
         <div v-else-if="onboardStep === 2" class="settings-section">
           <h3>3. 认证</h3>
-          <div class="field"><label>PAT Token</label><input v-model="onboardForm.token" type="password" data-testid="onboarding-token" placeholder="可留空（公开组织只读）" /></div>
-          <div class="field"><label>允许不安全 HTTP</label><input v-model="onboardForm.allowInsecureHttp" type="checkbox" data-testid="onboarding-allow-insecure" /></div>
-          <p class="hint">Token 使用 Windows DPAPI 加密保存，不写入 config.json 或日志。</p>
-          <button type="button" class="btn" data-testid="onboarding-test" :disabled="onboardBusy" @click="onboardingTest">测试连接</button>
+          <div class="field"><label>PAT Token</label><input v-model="onboardForm.token" :disabled="onboardBusy || state.hostConfig.status !== 'ready'" type="password" data-testid="onboarding-token" placeholder="可留空（公开组织只读）" /></div>
+          <div class="field"><label>允许不安全 HTTP</label><input v-model="onboardForm.allowInsecureHttp" :disabled="onboardBusy || state.hostConfig.status !== 'ready'" type="checkbox" data-testid="onboarding-allow-insecure" /></div>
+          <p class="hint">{{ credentialStorageHint }}</p>
+          <button type="button" class="btn" data-testid="onboarding-test" :disabled="onboardBusy || state.hostConfig.status !== 'ready'" @click="onboardingTest">测试连接</button>
         </div>
         <div v-else class="settings-section">
           <h3>4. 确认</h3>
@@ -367,11 +382,12 @@ ICiProvider { getLatest(componentId); getAggregate(componentId); subscribe('CI_U
           <div class="field"><label>组织</label><input :value="onboardForm.giteaOrg || '—'" disabled /></div>
           <p class="hint">点击“保存并启动”后应用会重启，并按新配置扫描真实仓库。</p>
         </div>
+        <p class="hint">连接配置变更将自动重启；正在执行及排队中的任务会被中断，不会自动重新运行。</p>
         <p v-if="onboardMessage" class="hint" data-testid="onboarding-message">{{ onboardMessage }}</p>
         <div class="inline settings-actions">
-          <button type="button" class="btn" data-testid="onboarding-back" :disabled="onboardStep === 0 || onboardBusy" @click="onboardingBack">上一步</button>
-          <button v-if="onboardStep < 3" type="button" class="btn primary" data-testid="onboarding-next" :disabled="onboardBusy" @click="onboardingNext">下一步</button>
-          <button v-else type="button" class="btn primary" data-testid="onboarding-finish" :disabled="onboardBusy" @click="onboardingFinish">保存并启动</button>
+          <button type="button" class="btn" data-testid="onboarding-back" :disabled="onboardStep === 0 || onboardBusy || state.hostConfig.status !== 'ready'" @click="onboardingBack">上一步</button>
+          <button v-if="onboardStep < 3" type="button" class="btn primary" data-testid="onboarding-next" :disabled="onboardBusy || state.hostConfig.status !== 'ready'" @click="onboardingNext">下一步</button>
+          <button v-else type="button" class="btn primary" data-testid="onboarding-finish" :disabled="onboardBusy || state.hostConfig.status !== 'ready'" @click="onboardingFinish">保存并启动</button>
         </div>
       </div>
       <!-- 设置 -->
@@ -390,22 +406,22 @@ ICiProvider { getLatest(componentId); getAggregate(componentId); subscribe('CI_U
             </section>
             <section id="settings-workspace" class="settings-section">
               <h3>工作区</h3>
-              <div class="field"><label>本地根目录</label><input v-model="configForm.workspaceRoot" data-testid="settings-workspace-root" placeholder="例如 D:\Workspace\repos" /></div>
+              <div class="field"><label>本地根目录</label><input v-model="configForm.workspaceRoot" :disabled="configBusy || state.hostConfig.status !== 'ready'" data-testid="settings-workspace-root" placeholder="例如 D:\Workspace\repos" /></div>
               <div class="field"><label>扫描频率</label><input disabled value="指纹 15s / 深扫变化触发" /></div>
-              <p class="hint">必须是已存在目录；保存并重启后，Host 会按该目录扫描真实仓库。</p>
+              <p class="hint">必须是已存在目录；连接配置变更保存后将自动重启，正在执行及排队中的任务会被中断，不会自动重新运行。</p>
             </section>
             <section id="settings-auth" class="settings-section">
               <h3>认证</h3>
-              <div class="field"><label>Gitea 地址</label><input v-model="configForm.giteaBaseUrl" data-testid="settings-gitea-url" placeholder="http://192.168.50.20:3000" /></div>
-              <div class="field"><label>组织</label><input v-model="configForm.giteaOrg" data-testid="settings-gitea-org" placeholder="RTCRepos" /></div>
-              <div class="field"><label>Token</label><input v-model="configForm.token" type="password" data-testid="settings-gitea-token" :placeholder="state.hostConfig.hasToken ? '已保存（留空则不修改）' : 'PAT（可留空，公开组织只读）'" /></div>
-              <div class="field"><label>允许不安全 HTTP</label><input v-model="configForm.allowInsecureHttp" type="checkbox" data-testid="settings-allow-insecure" /></div>
-              <div class="field"><label>清除已保存 Token</label><input v-model="configForm.clearToken" type="checkbox" data-testid="settings-clear-token" /></div>
-              <p class="hint">Token 使用 Windows DPAPI 加密保存到 `%LOCALAPPDATA%\MbdGitTool\token.bin`，不写入 config.json/日志。</p>
+              <div class="field"><label>Gitea 地址</label><input v-model="configForm.giteaBaseUrl" :disabled="configBusy || state.hostConfig.status !== 'ready'" data-testid="settings-gitea-url" placeholder="http://192.168.50.20:3000" /></div>
+              <div class="field"><label>组织</label><input v-model="configForm.giteaOrg" :disabled="configBusy || state.hostConfig.status !== 'ready'" data-testid="settings-gitea-org" placeholder="RTCRepos" /></div>
+              <div class="field"><label>Token</label><input v-model="configForm.token" :disabled="configBusy || state.hostConfig.status !== 'ready'" type="password" data-testid="settings-gitea-token" :placeholder="state.hostConfig.hasToken ? '已保存（留空则不修改）' : 'PAT（可留空，公开组织只读）'" /></div>
+              <div class="field"><label>允许不安全 HTTP</label><input v-model="configForm.allowInsecureHttp" :disabled="configBusy || state.hostConfig.status !== 'ready'" type="checkbox" data-testid="settings-allow-insecure" /></div>
+              <div class="field"><label>清除已保存 Token</label><input v-model="configForm.clearToken" :disabled="configBusy || state.hostConfig.status !== 'ready'" type="checkbox" data-testid="settings-clear-token" /></div>
+              <p class="hint">{{ credentialStorageHint }}</p>
               <div class="inline settings-actions">
-                <button type="button" class="btn" data-testid="settings-test-gitea" :disabled="configBusy" @click="onTestGitea">测试连接</button>
-                <button type="button" class="btn primary" data-testid="settings-save-config" :disabled="configBusy" @click="onSaveConfig">保存配置</button>
-                <button type="button" class="btn" data-testid="settings-restart-app" :disabled="configBusy" @click="onRestartApp">保存并重启</button>
+                <button type="button" class="btn" data-testid="settings-test-gitea" :disabled="configBusy || state.hostConfig.status !== 'ready'" @click="onTestGitea">测试连接</button>
+                <button type="button" class="btn primary" data-testid="settings-save-config" :disabled="configBusy || state.hostConfig.status !== 'ready'" @click="onSaveConfig">保存配置</button>
+                <button type="button" class="btn" data-testid="settings-restart-app" :disabled="configBusy" @click="onRestartApp">重试重启</button>
               </div>
               <p v-if="configMessage" class="hint" data-testid="settings-config-message">{{ configMessage }}</p>
             </section>
@@ -642,7 +658,7 @@ ICiProvider { getLatest(componentId); getAggregate(componentId); subscribe('CI_U
         <table class="anchor-table">
           <thead><tr><th>快捷键</th><th>动作</th></tr></thead>
           <tbody>
-            <tr><td class="mono">Ctrl+K</td><td>聚焦搜索</td></tr>
+            <tr><td class="mono">Ctrl+F / Ctrl+K</td><td>聚焦搜索</td></tr>
             <tr><td class="mono">Ctrl+1 / Ctrl+2</td><td>工作台 / 文件夹视图</td></tr>
             <tr><td class="mono">F5</td><td>刷新当前视图</td></tr>
             <tr><td class="mono">Alt+1…Alt+5</td><td>PULL / FETCH / CHKOUT / COMMIT / PUSH</td></tr>

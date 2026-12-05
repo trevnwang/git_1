@@ -27,14 +27,14 @@ namespace MbdGitTool.Host.Services;
 /// （含预跳过、取消未开始、job 级内部异常、重启改写等路径），追加 jobId/jobItemId/result/backupRef；</para>
 /// <para>持久化 <c>%LOCALAPPDATA%\MbdGitTool\jobs\jobs.json</c>（<see cref="AppConfig.JobsRoot"/> 可注入）；
 /// 重启加载时 RUNNING item → <c>INTERRUPTED</c>、未开始 PENDING item → <c>CANCELED</c>（进程重启未执行），
-/// 绝不重复执行；最多保留最近 200 个 job；</para>
+/// 绝不重复执行；普通终态历史最多保留最近 200 个，未完成、重启中断和结果待人工核对的作业全部保留；</para>
 /// <para>每次状态/逐仓进度变化通过 <see cref="EventSink"/> 推送
 /// <c>{ event:"JOB_UPDATED", jobId, current:JobDto, data:JobDto, state, total, cancellable }</c>；
 /// <c>args.dryRun=true</c> 的作业只输出预检（item/job state = <c>PREVIEW</c>），零仓库写。</para>
 /// </summary>
 public sealed class JobEngine : IDisposable
 {
-    /// <summary>任务历史上限（与 <see cref="JobStore.MaxJobs"/> 一致）。</summary>
+    /// <summary>普通终态任务历史上限（与 <see cref="JobStore.MaxJobs"/> 一致）。</summary>
     public const int MaxRetainedJobs = JobStore.MaxJobs;
 
     /// <summary>getJobs 默认返回条数。</summary>
@@ -45,6 +45,9 @@ public sealed class JobEngine : IDisposable
 
     /// <summary>单次 runBatch 的 item 上限（组件 × 仓类型）。</summary>
     public const int MaxBatchItems = 800;
+
+    private const string LegacyNotAppliedNote = "journal reconcile: NOT_APPLIED（写前 HEAD 未变化，可安全重试）";
+    private const string UnknownReconcileNote = "journal reconcile: UNKNOWN_APPLIED（操作结果未知，请先人工核对再重试）";
 
     /// <summary>允许的批量 kind（SRS §8.1 job.kind CHECK 子集；REPAIR 等修复类不在本轮实现）。</summary>
     private static readonly string[] KindWhitelist =
@@ -76,10 +79,16 @@ public sealed class JobEngine : IDisposable
     private readonly Task _worker;
     private readonly object _sync = new();
     private readonly List<JobRecord> _jobs = new();
+    private readonly List<JobUpdatedEventDto> _pendingRecoveryEvents = new();
+    private TaskCompletionSource _activeJobIdle = CompletedSource();
+    private TaskCompletionSource _recoveryDeliveryIdle = CompletedSource();
+    private Action<object>? _eventSink;
 
     private bool _loaded;
     private bool _disposed;
-    private int _trashCleanupStarted;
+    private bool _restartQuiescing;
+    private int _restartPreparationsInFlight;
+    private int _recoveryDeliveriesInFlight;
 
     /// <param name="config">应用配置（工作区/JobsRoot；审计与作业持久化落点）。</param>
     /// <param name="snapshots">快照服务（job 开始时 read-through 刷新，保证矩阵/路径基于动作前状态）。</param>
@@ -90,7 +99,7 @@ public sealed class JobEngine : IDisposable
     /// <param name="onJobFinished">作业结束回调（HostCommandRouter 用于失效派生缓存/刷新 CAS 基线）。</param>
     /// <param name="journal">
     /// M2b-2b 写前 journal（FR-SAFE-04；可空 = 不写 journal）。批量自定义 kind（SYNC/DELETE/CLONE/
-    /// RESTORE/CREATE/TAG）在 git 写前由 JobEngine 写 STARTED/DONE/FAILED；单仓五键由
+    /// RESTORE/CREATE/TAG）在 git 写前由 JobEngine 写 STARTED，结束时记录确定结果或结果未知；单仓五键由
     /// <see cref="RepoActionService"/> 写（同一实例注入）。仅显式 <see cref="AppConfig.JournalRoot"/>
     /// 非空且未注入时按 config 创建，避免单测写真实用户目录。
     /// </param>
@@ -147,7 +156,30 @@ public sealed class JobEngine : IDisposable
     /// <c>{ event:"JOB_UPDATED", jobId, current:JobDto, data:JobDto, state, total, cancellable }</c>；
     /// <c>current</c> 与 <c>data</c> 为同一份 job 快照；回调异常不影响作业。
     /// </summary>
-    public Action<object>? EventSink { get; set; }
+    public Action<object>? EventSink
+    {
+        get { lock (_sync) return _eventSink; }
+        set
+        {
+            lock (_sync) _eventSink = value;
+            FlushRecoveryEvents();
+        }
+    }
+
+    internal async Task<bool> WaitForRecoveryNotificationsAsync(CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            Task wait;
+            lock (_sync)
+            {
+                if (_recoveryDeliveriesInFlight == 0)
+                    return !_jobs.Any(job => job.RecoveryNotificationPending);
+                wait = _recoveryDeliveryIdle.Task;
+            }
+            await wait.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
 
     /// <summary>已加载的作业数（诊断用；不含内存队列中的内部对象）。</summary>
     public int RetainedJobCount
@@ -170,7 +202,9 @@ public sealed class JobEngine : IDisposable
     public CommandResult RunBatch(RunBatchParams parameters)
     {
         ArgumentNullException.ThrowIfNull(parameters);
-        EnsureLoaded();
+        if (string.Equals(parameters.Kind?.Trim(), "PULL", StringComparison.OrdinalIgnoreCase))
+            return CommandResult.Failure(BridgeErrorCodes.ActionNotAllowed, "批量 PULL 必须先完成预检并确认整合策略");
+        if (!EnsureLoaded()) return JobHistoryUnavailable();
 
         var validation = TryBuildBatchPlan(
             parameters,
@@ -185,17 +219,66 @@ public sealed class JobEngine : IDisposable
         }
 
         var job = CreateJob(kind, arguments, items, actor: Environment.UserName, requestId: Guid.NewGuid().ToString("N"));
-        Enqueue(job);
+        var enqueueError = Enqueue(job);
+        if (enqueueError is not null) return enqueueError;
         Publish(job);
         HostLog.Info(
             $"runBatch 受理：job={job.Id} kind={kind} items={job.Items.Count} skipped={preSkipped}");
         return CommandResult.Success(new RunBatchResultDto(job.Id, true, job.Items.Count, preSkipped));
     }
 
+    internal CommandResult SubmitReviewedPull(IReadOnlyList<ReviewedPullItem> reviewed)
+    {
+        if (!EnsureLoaded()) return JobHistoryUnavailable();
+        var skipped = 0;
+        var items = new List<JobItemRecord>(reviewed.Count);
+        foreach (var target in reviewed)
+        {
+            var preflight = target.Preflight;
+            var item = new JobItemRecord
+            {
+                Id = string.Empty,
+                ComponentId = preflight.ComponentId,
+                RepoType = preflight.RepoType,
+                RepoName = preflight.RepoName,
+                State = JobItemStates.Pending
+            };
+            if (preflight.State == "FAILED")
+            {
+                item.State = JobItemStates.Skipped;
+                item.ErrorCode = preflight.ErrorCode;
+                item.Message = preflight.Message;
+                item.FinishedAt = Now();
+                skipped++;
+            }
+            else if (preflight.LocalPath is not null && preflight.Branch is not null
+                && preflight.LocalHead is not null && preflight.RemoteHead is not null && preflight.OriginHash is not null
+                && target.Strategy is "FF" or "MERGE" or "REBASE")
+            {
+                item.PullPlan = new StoredPullPlan(
+                    preflight.LocalPath, preflight.Branch, preflight.LocalHead, preflight.RemoteHead,
+                    target.Strategy, preflight.OriginHash);
+                item.ExpectHead = preflight.LocalHead;
+            }
+            else
+            {
+                return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "PULL 预检计划不完整");
+            }
+            items.Add(item);
+        }
+        if (items.Count is 0 or > MaxBatchItems)
+            return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "PULL 预检目标数量无效");
+        var job = CreateJob("PULL", DefaultArguments(), items, Environment.UserName, Guid.NewGuid().ToString("N"));
+        var enqueueError = Enqueue(job);
+        if (enqueueError is not null) return enqueueError;
+        Publish(job);
+        return CommandResult.Success(new RunBatchResultDto(job.Id, true, items.Count, skipped));
+    }
+
     /// <summary>AC-OP-25：把 CREATE 作业的撤销提交为 CREATE_UNDO job（任务中心可见、可取消/审计）。</summary>
     public CommandResult RunCreateUndo(string? sourceJobId)
     {
-        EnsureLoaded();
+        if (!EnsureLoaded()) return JobHistoryUnavailable();
         var id = sourceJobId?.Trim();
         if (string.IsNullOrWhiteSpace(id)) return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "缺少 jobId");
         JobRecord? original;
@@ -203,6 +286,8 @@ public sealed class JobEngine : IDisposable
         if (original is null) return CommandResult.Failure(BridgeErrorCodes.JobNotFound, "作业不存在");
         if (!string.Equals(original.Kind, "CREATE", StringComparison.Ordinal))
             return CommandResult.Failure(BridgeErrorCodes.ActionNotAllowed, "只有 CREATE 作业可撤销");
+        var sourceValidation = ValidateSourceWorkspace(original);
+        if (sourceValidation is not null) return sourceValidation;
         var branch = original.Arguments.Branch;
         if (string.IsNullOrWhiteSpace(branch)) return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "原 CREATE 作业缺少分支名");
         var items = original.Items
@@ -220,14 +305,15 @@ public sealed class JobEngine : IDisposable
         if (items.Count == 0) return CommandResult.Failure(BridgeErrorCodes.ActionNotAllowed, "原 CREATE 作业没有可撤销的已创建分支");
         var arguments = new StoredJobArguments(branch, null, null, true, false, false, false, false, false, null, null, false, null, original.Id);
         var job = CreateJob("CREATE_UNDO", arguments, items, Environment.UserName, Guid.NewGuid().ToString("N"));
-        Enqueue(job);
+        var enqueueError = Enqueue(job);
+        if (enqueueError is not null) return enqueueError;
         Publish(job);
         return CommandResult.Success(new RunBatchResultDto(job.Id, true, job.Items.Count, 0));
     }
-    /// <summary><c>getJobs</c>：返回最近作业（创建时间倒序，limit 默认 50 / 上限 200）。</summary>
+    /// <summary><c>getJobs</c>：分页返回作业（创建时间倒序，limit 默认 50 / 上限 200）。</summary>
     public CommandResult GetJobs(GetJobsParams parameters)
     {
-        EnsureLoaded();
+        if (!EnsureLoaded()) return JobHistoryUnavailable();
         var limit = parameters?.Limit ?? DefaultGetJobsLimit;
         if (limit < 1 || limit > MaxRetainedJobs)
         {
@@ -237,23 +323,57 @@ public sealed class JobEngine : IDisposable
                 new Dictionary<string, object?> { ["field"] = "limit", ["limit"] = parameters?.Limit });
         }
 
-        List<JobDto> jobs;
-        lock (_sync)
+        var offset = parameters?.Offset ?? 0;
+        if (offset < 0)
         {
-            jobs = new List<JobDto>(Math.Min(limit, _jobs.Count));
-            for (var index = _jobs.Count - 1; index >= 0 && jobs.Count < limit; index--)
-            {
-                jobs.Add(ToDto(_jobs[index]));
-            }
+            return CommandResult.Failure(
+                BridgeErrorCodes.InvalidArgument,
+                "参数 offset 不能为负数",
+                new Dictionary<string, object?> { ["field"] = "offset", ["offset"] = parameters?.Offset });
         }
 
-        return CommandResult.Success(new JobsDto(jobs));
+        var segment = parameters?.Segment?.Trim().ToLowerInvariant();
+        if (segment is not null and not ("active" or "history"))
+        {
+            return CommandResult.Failure(
+                BridgeErrorCodes.InvalidArgument,
+                "参数 segment 只能为 active 或 history",
+                new Dictionary<string, object?> { ["field"] = "segment", ["segment"] = parameters?.Segment });
+        }
+
+        List<JobDto> jobs;
+        int total;
+        int activeTotal;
+        int historyTotal;
+        int? nextOffset;
+        lock (_sync)
+        {
+            total = 0;
+            activeTotal = 0;
+            historyTotal = 0;
+            jobs = new List<JobDto>(Math.Min(limit, _jobs.Count));
+            for (var index = _jobs.Count - 1; index >= 0; index--)
+            {
+                var job = _jobs[index];
+                var active = job.State is JobStates.Pending or JobStates.Running;
+                if (active) activeTotal++;
+                else historyTotal++;
+                if ((segment == "active" && !active) || (segment == "history" && active))
+                    continue;
+                if (total >= offset && jobs.Count < limit)
+                    jobs.Add(ToDto(job));
+                total++;
+            }
+            nextOffset = offset < total && jobs.Count < total - offset ? offset + jobs.Count : null;
+        }
+
+        return CommandResult.Success(new JobsDto(jobs, total, nextOffset, activeTotal, historyTotal));
     }
 
     /// <summary><c>getJob</c>：按 jobId 返回作业快照（含逐仓 item 状态/HEAD/backupRef）。</summary>
     public CommandResult GetJob(GetJobParams parameters)
     {
-        EnsureLoaded();
+        if (!EnsureLoaded()) return JobHistoryUnavailable();
         var jobId = parameters?.JobId?.Trim();
         if (string.IsNullOrEmpty(jobId))
         {
@@ -287,7 +407,7 @@ public sealed class JobEngine : IDisposable
     /// </summary>
     public CommandResult CancelJob(CancelJobParams parameters)
     {
-        EnsureLoaded();
+        if (!EnsureLoaded()) return JobHistoryUnavailable();
         var jobId = parameters?.JobId?.Trim();
         if (string.IsNullOrEmpty(jobId))
         {
@@ -300,6 +420,7 @@ public sealed class JobEngine : IDisposable
         JobRecord? job;
         CancelJobResultDto result;
         var jobFinalizedByCancel = false;
+        var cancellationPersisted = true;
         lock (_sync)
         {
             job = FindJobUnsafe(jobId);
@@ -327,7 +448,13 @@ public sealed class JobEngine : IDisposable
                 job.State = JobStates.Canceled;
                 job.FinishedAt = Now();
                 CancelPendingItemsUnsafe(job, "作业取消：未开始执行");
-                PersistUnsafe();
+                job.RecoveryNotificationPending = true;
+                cancellationPersisted = TryPersistUnsafe();
+                if (!cancellationPersisted)
+                {
+                    job.PersistenceFailure = true;
+                    job.PreserveOnRestart = true;
+                }
 
                 // 每 item 终态恰 1 行审计（PENDING 取消路径原先漏写）。
                 WriteMissingItemAuditsUnsafe(job);
@@ -356,16 +483,19 @@ public sealed class JobEngine : IDisposable
         }
 
         HostLog.Info($"cancelJob：job={job.Id} state={result.State}");
+        if (!cancellationPersisted)
+            return CommandResult.Failure(BridgeErrorCodes.IoError, "排队作业已停止，但取消结果保存失败；请检查作业目录并在重启后核对");
         return CommandResult.Success(result);
     }
 
     /// <summary>
     /// <c>retryFailed</c>：用原作业的 FAILED/INTERRUPTED/CANCELED items 创建新 job（同一 kind/args）。
-    /// <para>原作业必须已结束；无可重试项时不创建空作业（jobId=null, accepted=false）。</para>
+    /// <para>原作业必须已结束；中断或已开始但结果未知的取消、超时及内部异常项需人工核对并显式确认。
+    /// 无可重试项时不创建空作业（jobId=null, accepted=false）。</para>
     /// </summary>
     public CommandResult RetryFailed(RetryFailedParams parameters)
     {
-        EnsureLoaded();
+        if (!EnsureLoaded()) return JobHistoryUnavailable();
         var jobId = parameters?.JobId?.Trim();
         if (string.IsNullOrEmpty(jobId))
         {
@@ -393,6 +523,29 @@ public sealed class JobEngine : IDisposable
                     new Dictionary<string, object?> { ["jobId"] = original.Id, ["state"] = original.State });
             }
 
+            var sourceValidation = ValidateSourceWorkspace(original);
+            if (sourceValidation is not null) return sourceValidation;
+
+            if (original.Kind == "PULL")
+                return CommandResult.Failure(BridgeErrorCodes.ActionNotAllowed,
+                    "PULL 的仓库或远端状态可能已变化；请重新发起 PULL 预检并选择整合方式");
+
+            var unknownCount = original.Items.Count(item =>
+                item.State is JobItemStates.Failed or JobItemStates.Interrupted or JobItemStates.Canceled
+                && RequiresOutcomeConfirmation(item.State, item.StartedAt, item.ErrorCode, item.Message));
+            if (unknownCount > 0 && parameters?.ConfirmUnknown != true)
+            {
+                return CommandResult.Failure(
+                    BridgeErrorCodes.ConfirmRequired,
+                    $"有 {unknownCount} 个中断或结果未知的仓库项；请先逐仓核对实际状态，确认后再重试",
+                    new Dictionary<string, object?>
+                    {
+                        ["jobId"] = original.Id,
+                        ["reason"] = JournalReconciler.UnknownApplied,
+                        ["unknownCount"] = unknownCount
+                    });
+            }
+
             retryItems = original.Items
                 .Where(item => item.State is JobItemStates.Failed or JobItemStates.Interrupted or JobItemStates.Canceled)
                 .Select((item, index) => new JobItemRecord
@@ -417,10 +570,39 @@ public sealed class JobEngine : IDisposable
             retryItems,
             actor: Environment.UserName,
             requestId: Guid.NewGuid().ToString("N"));
-        Enqueue(job);
+        var enqueueError = Enqueue(job);
+        if (enqueueError is not null) return enqueueError;
         Publish(job);
         HostLog.Info($"retryFailed：原 job={original.Id} → 新 job={job.Id} items={job.Items.Count}");
         return CommandResult.Success(new RetryFailedResultDto(job.Id, true, job.Items.Count));
+    }
+
+    internal static bool RequiresOutcomeConfirmation(
+        string? state,
+        string? startedAt,
+        string? errorCode,
+        string? message) =>
+        string.IsNullOrWhiteSpace(state)
+        || state == JobItemStates.Interrupted
+        || errorCode == BridgeErrorCodes.ReconcileUnknown
+        || message?.Contains(LegacyNotAppliedNote, StringComparison.Ordinal) == true
+        || message?.Contains(UnknownReconcileNote, StringComparison.Ordinal) == true
+        || (!string.IsNullOrWhiteSpace(startedAt)
+            && (state == JobItemStates.Canceled
+                || errorCode is BridgeErrorCodes.Timeout or BridgeErrorCodes.Internal));
+
+    private static bool IsRepairKind(string? kind) =>
+        string.Equals(kind, "REPAIR", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(kind, "RECLONE", StringComparison.OrdinalIgnoreCase);
+
+    private static string WithRepairDetail(string? kind, string note, string? detail) =>
+        IsRepairKind(kind) && !string.IsNullOrWhiteSpace(detail) ? note + "；" + detail : note;
+
+    private static string WithReconcileNote(string message, string note, bool preserveRepairDetail)
+    {
+        var previous = message.Replace(note, string.Empty, StringComparison.Ordinal).Trim('；', ' ');
+        var prefix = string.IsNullOrWhiteSpace(previous) ? string.Empty : previous + "；";
+        return (preserveRepairDetail ? prefix : Truncate(prefix, 500 - note.Length) ?? string.Empty) + note;
     }
 
     // ------------------------------------------------------------------ worker / 执行
@@ -436,30 +618,64 @@ public sealed class JobEngine : IDisposable
             return;
         }
 
-        var detail = string.Equals(status, JournalReconciler.NotApplied, StringComparison.Ordinal)
-            ? "NOT_APPLIED（写前 HEAD 未变化，可安全重试）"
-            : "UNKNOWN_APPLIED（写后 HEAD 已变化，请人工核对）";
+        var note = string.Equals(status, JournalReconciler.NotApplied, StringComparison.Ordinal)
+            ? "journal reconcile: NOT_APPLIED（已确认未执行）"
+            : UnknownReconcileNote;
 
-        EnsureLoaded();
+        if (!EnsureLoaded()) throw new IOException("无法加载作业历史，不能回写恢复结果");
         JobRecord? job;
         lock (_sync)
         {
             job = FindJobUnsafe(jobId!);
             if (job is null)
             {
-                return;
+                throw new IOException("恢复结果关联的作业不存在或已被裁剪；请人工核对并恢复作业历史");
             }
 
             var item = job.Items.FirstOrDefault(entry =>
                 string.Equals(entry.Id, jobItemId, StringComparison.Ordinal));
             if (item is null)
             {
-                return;
+                throw new IOException("恢复结果关联的仓库项不存在；请人工核对作业历史");
             }
 
-            var prefix = string.IsNullOrWhiteSpace(item.Message) ? string.Empty : item.Message + "；";
-            item.Message = Truncate(prefix + "journal reconcile: " + detail, 500);
-            PersistUnsafe();
+            var originalMessage = item.Message;
+            var originalErrorCode = item.ErrorCode;
+            var originalPreserveOnRestart = job.PreserveOnRestart;
+            var changed = false;
+            var message = item.Message ?? string.Empty;
+            if (message.Contains(LegacyNotAppliedNote, StringComparison.Ordinal))
+            {
+                message = message.Replace(LegacyNotAppliedNote, string.Empty, StringComparison.Ordinal)
+                    .Trim('；', ' ');
+                changed = true;
+            }
+            if (!message.Contains(note, StringComparison.Ordinal)
+                || (!IsRepairKind(job.Kind) && message.Length > 500))
+            {
+                message = WithReconcileNote(message, note, IsRepairKind(job.Kind));
+                changed = true;
+            }
+            if (changed) item.Message = message;
+            if (string.Equals(status, JournalReconciler.UnknownApplied, StringComparison.Ordinal)
+                && item.ErrorCode != BridgeErrorCodes.ReconcileUnknown)
+            {
+                item.ErrorCode = BridgeErrorCodes.ReconcileUnknown;
+                changed = true;
+            }
+            if (!job.PreserveOnRestart)
+            {
+                job.PreserveOnRestart = true;
+                changed = true;
+            }
+            if (!changed) return;
+            if (!TryPersistUnsafe())
+            {
+                item.Message = originalMessage;
+                item.ErrorCode = originalErrorCode;
+                job.PreserveOnRestart = originalPreserveOnRestart;
+                throw new IOException("无法保存作业恢复结果");
+            }
         }
 
         Publish(job);
@@ -517,6 +733,7 @@ public sealed class JobEngine : IDisposable
                 job.StartedAt = Now();
                 jobCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
                 job.Cts = jobCts;
+                _activeJobIdle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 PersistUnsafe();
             }
 
@@ -527,7 +744,7 @@ public sealed class JobEngine : IDisposable
 
             foreach (var item in job.Items)
             {
-                if (jobCts.Token.IsCancellationRequested)
+                if (jobCts.Token.IsCancellationRequested || job.PersistenceFailure)
                 {
                     CancelRemainingItems(job);
                     break;
@@ -549,7 +766,7 @@ public sealed class JobEngine : IDisposable
             {
                 CancelRemainingItemsUnsafe(job, "作业取消：未开始执行");
                 FinalizeJobUnsafe(job);
-                PersistUnsafe();
+                if (!TryPersistUnsafe()) MarkPersistenceFailureUnsafe(job);
             }
 
             Publish(job);
@@ -569,29 +786,39 @@ public sealed class JobEngine : IDisposable
 
                 job.CancelRequested = false;
                 FinalizeJobUnsafe(job);
-                PersistUnsafe();
+                if (!TryPersistUnsafe()) MarkPersistenceFailureUnsafe(job);
             }
 
             Publish(job);
         }
         finally
         {
-            lock (_sync)
-            {
-                job.Cts = null;
-            }
-
-            jobCts?.Dispose();
             try
             {
-                _snapshots.Invalidate();
-            }
-            catch (ObjectDisposedException)
-            {
-                // 快照服务已销毁（宿主关闭）：忽略。
-            }
+                lock (_sync)
+                {
+                    job.Cts = null;
+                }
 
-            InvokeJobFinished();
+                jobCts?.Dispose();
+                try
+                {
+                    _snapshots.Invalidate();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // 快照服务已销毁（宿主关闭）：忽略。
+                }
+
+                InvokeJobFinished();
+            }
+            finally
+            {
+                lock (_sync)
+                {
+                    _activeJobIdle.TrySetResult();
+                }
+            }
         }
     }
 
@@ -622,17 +849,30 @@ public sealed class JobEngine : IDisposable
     {
         var stopwatch = Stopwatch.StartNew();
         var repoState = "UNKNOWN";
+        bool started;
 
         lock (_sync)
         {
+            if (job.State != JobStates.Running || item.State != JobItemStates.Pending || cancellationToken.IsCancellationRequested)
+                return;
             item.State = JobItemStates.Running;
             item.StartedAt = Now();
-
-            // 不在此处落盘：即使进程崩溃，下次加载会把 RUNNING item 标 INTERRUPTED（未开始 PENDING 标 CANCELED，
-            // 不重复执行），状态语义不变；避免大批量作业每个 item 都重写整份 jobs.json。
+            started = TryPersistUnsafe();
+            if (!started)
+            {
+                item.State = JobItemStates.Failed;
+                item.StartedAt = null;
+                item.FinishedAt = Now();
+                item.ErrorCode = BridgeErrorCodes.IoError;
+                item.Message = "无法保存作业项开始状态；本项未执行任何写操作，请检查作业目录后重试";
+                WriteItemAuditUnsafe(job, item, repoState,
+                    new BatchItemResult(item.State, item.ErrorCode, item.Message), stopwatch.ElapsedMilliseconds);
+            }
         }
 
         Publish(job);
+        if (!started)
+            return;
 
         index.TryGetRepo(item.ComponentId, item.RepoType, out var repo);
         BatchItemResult result;
@@ -681,7 +921,7 @@ public sealed class JobEngine : IDisposable
             result = new BatchItemResult(
                 JobItemStates.Canceled,
                 null,
-                "已取消（当前 git 进程已终止）");
+                "已取消；执行可能已部分应用，请先人工核对再重试");
         }
         catch (Exception ex)
         {
@@ -696,10 +936,20 @@ public sealed class JobEngine : IDisposable
 
         lock (_sync)
         {
+            if (item.State == JobItemStates.Interrupted)
+            {
+                result = result with
+                {
+                    State = JobItemStates.Interrupted,
+                    ErrorCode = BridgeErrorCodes.ReconcileUnknown,
+                    Message = WithRepairDetail(job.Kind,
+                        "应用重启：执行中断，结果未知，请先人工核对再重试", result.Message)
+                };
+            }
             item.State = result.State;
             item.FinishedAt = Now();
             item.ErrorCode = Truncate(result.ErrorCode, 128);
-            item.Message = Truncate(result.Message, 500);
+            item.Message = IsRepairKind(job.Kind) ? result.Message : Truncate(result.Message, 500);
             item.PreHead = result.PreHead;
             item.PostHead = result.PostHead;
             item.BackupRef = Truncate(result.BackupRef, 256);
@@ -711,7 +961,16 @@ public sealed class JobEngine : IDisposable
                 job.CancelRequested = true;
             }
 
-            PersistUnsafe();
+            if (!TryPersistUnsafe())
+            {
+                item.State = JobItemStates.Interrupted;
+                item.ErrorCode = BridgeErrorCodes.IoError;
+                item.Message = WithRepairDetail(job.Kind,
+                    "无法保存执行结果；操作可能已生效，请先人工核对再重试", item.Message);
+                item.Preview = false;
+                job.PersistenceFailure = true;
+                job.PreserveOnRestart = true;
+            }
 
             // 已执行 item 的终态审计只在这里写 1 行（AuditWritten 保证不重复）。
             WriteItemAuditUnsafe(job, item, repoState, result, stopwatch.ElapsedMilliseconds);
@@ -789,9 +1048,13 @@ public sealed class JobEngine : IDisposable
         // AC-SAFE-08：写前先把 pre_head/expect_head 落库（崩溃后仍可审计；不每条重写整份 job 的路径在此接受）。
         if (repo?.Repo.LocalPath is { Length: > 0 } preflightPath)
         {
-            item.PreHead ??= await ReadJournalHeadAsync(repo, cancellationToken).ConfigureAwait(false);
-            item.ExpectHead ??= repo.Repo.HeadSha;
-            PersistUnsafe();
+            var preHead = await ReadJournalHeadAsync(repo, cancellationToken).ConfigureAwait(false);
+            lock (_sync)
+            {
+                item.PreHead ??= preHead;
+                item.ExpectHead ??= repo.Repo.HeadSha;
+                PersistUnsafe();
+            }
         }
 
         if (arguments.DryRun)
@@ -799,7 +1062,8 @@ public sealed class JobEngine : IDisposable
             // dryRun：只做逐仓只读预检（状态矩阵/本地/分支/upstream/dirty/untracked/unpushed/stash），
             // 不 fetch / 不建 ref / 不 stash / 不 reset / 不移动目录；item 记 PREVIEW。
             var preview = await _batch
-                .PreviewAsync(job.Kind, repo, item.ComponentId, item.RepoType, arguments, cancellationToken)
+                .PreviewAsync(job.Kind, repo, item.ComponentId, item.RepoType, arguments, cancellationToken,
+                    RepoActionService.IsOffline(index.Snapshot))
                 .ConfigureAwait(false);
             return (preview, null, repoState);
         }
@@ -811,8 +1075,8 @@ public sealed class JobEngine : IDisposable
         }
 
         // FR-SAFE-04 / ADR D-026 M2b-2b：批量自定义 kind（SYNC/CLONE/DELETE/RESTORE/CREATE/TAG）在
-        // git 写前由 JobEngine 落 journal STARTED（含 preHead/localPath/job 关联）；成功 DONE、失败/取消/
-        // 异常 FAILED。单仓五键由 RepoActionService 写，避免重复。
+        // git 写前由 JobEngine 落 journal STARTED；确定成功/失败分别记录 DONE/FAILED，
+        // 取消、超时或异常须保守标记结果未知。单仓五键由 RepoActionService 写，避免重复。
         var journalEntry = _journal?.Begin(
             job.Kind,
             item.ComponentId,
@@ -822,9 +1086,29 @@ public sealed class JobEngine : IDisposable
             job.Id,
             item.Id);
 
+        if (_journal is not null && journalEntry is null)
+        {
+            return (new BatchItemResult(
+                JobItemStates.Failed,
+                BridgeErrorCodes.IoError,
+                "写前操作日志不可写，本次仓库写操作未执行；请检查日志目录后重试"), null, repoState);
+        }
+
         try
         {
-            var result = job.Kind switch
+            BatchItemResult? preflightFailure = null;
+            string? fetchWarning = null;
+            var clearUpstream = job.Kind == "FIX_UPSTREAM"
+                && string.Equals(arguments.Mode, "CLEAR_UPSTREAM", StringComparison.OrdinalIgnoreCase);
+            if (job.Kind is "CREATE" or "FIX_DETACHED" || clearUpstream)
+            {
+                var offline = index.Snapshot?.Source is "local" or "local+gitea"
+                    && !string.IsNullOrWhiteSpace(index.Snapshot.Error);
+                (preflightFailure, fetchWarning) = await _batch.PrepareSafeLocalWriteAsync(
+                    repo, item.RepoType, job.Kind, offline, clearUpstream, cancellationToken).ConfigureAwait(false);
+            }
+
+            var result = preflightFailure ?? job.Kind switch
             {
                 "SYNC" => await _batch.SyncAsync(repo, item.ComponentId, item.RepoType, arguments, cancellationToken)
                     .ConfigureAwait(false),
@@ -847,14 +1131,60 @@ public sealed class JobEngine : IDisposable
                     BridgeErrorCodes.InvalidArgument,
                     $"不支持的 kind：{job.Kind}")
             };
+            if (fetchWarning is not null)
+                result = result with { Message = Truncate(fetchWarning, 180) + "；" + result.Message };
 
-            if (result.State == JobItemStates.Ok)
+            lock (_sync)
             {
-                _journal?.Complete(journalEntry, result.PostHead);
-            }
-            else
-            {
-                _journal?.Fail(journalEntry, result.ErrorCode ?? result.State);
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    var recorded = _journal?.MarkUnknown(journalEntry, result.PostHead) != false;
+                    result = result with
+                    {
+                        State = JobItemStates.Canceled,
+                        ErrorCode = null,
+                        Message = WithRepairDetail(job.Kind, recorded
+                            ? "已取消；执行可能已部分应用，请先人工核对再重试"
+                            : "已取消；" + OperationJournal.ClosureFailureMessage, result.Message)
+                    };
+                }
+                else if (result.State == JobItemStates.Canceled
+                    || result.ErrorCode is BridgeErrorCodes.Timeout or BridgeErrorCodes.Internal or BridgeErrorCodes.ReconcileUnknown)
+                {
+                    if (_journal?.MarkUnknown(journalEntry, result.PostHead) == false)
+                    {
+                        var canceled = result.State == JobItemStates.Canceled;
+                        result = result with
+                        {
+                            State = canceled ? JobItemStates.Canceled : JobItemStates.Failed,
+                            ErrorCode = canceled ? null : BridgeErrorCodes.ReconcileUnknown,
+                            Message = WithRepairDetail(job.Kind,
+                                (canceled ? "已取消；" : string.Empty) + OperationJournal.ClosureFailureMessage,
+                                result.Message)
+                        };
+                    }
+                    else if (result.State == JobItemStates.Canceled)
+                        result = result with { ErrorCode = null };
+                }
+                else if (result.State == JobItemStates.Ok)
+                {
+                    if (_journal?.Complete(journalEntry, result.PostHead) == false)
+                        result = result with
+                        {
+                            State = JobItemStates.Failed,
+                            ErrorCode = BridgeErrorCodes.ReconcileUnknown,
+                            Message = WithRepairDetail(job.Kind, OperationJournal.ClosureFailureMessage, result.Message)
+                        };
+                }
+                else if (_journal?.Fail(journalEntry, result.ErrorCode ?? result.State) == false)
+                {
+                    result = result with
+                    {
+                        State = JobItemStates.Failed,
+                        ErrorCode = BridgeErrorCodes.ReconcileUnknown,
+                        Message = WithRepairDetail(job.Kind, OperationJournal.ClosureFailureMessage, result.Message)
+                    };
+                }
             }
 
             if (result.State == JobItemStates.Ok && result.PostHead is null)
@@ -866,12 +1196,17 @@ public sealed class JobEngine : IDisposable
         }
         catch (OperationCanceledException)
         {
-            _journal?.Fail(journalEntry, BridgeErrorCodes.Timeout);
+            if (_journal?.MarkUnknown(journalEntry) == false)
+                return (new BatchItemResult(
+                    JobItemStates.Canceled, null, "已取消；" + OperationJournal.ClosureFailureMessage), null, repoState);
             throw;
         }
         catch
         {
-            _journal?.Fail(journalEntry, BridgeErrorCodes.Internal);
+            if (_journal?.MarkUnknown(journalEntry) == false)
+                return (new BatchItemResult(
+                    JobItemStates.Failed, BridgeErrorCodes.ReconcileUnknown,
+                    OperationJournal.ClosureFailureMessage), null, repoState);
             throw;
         }
     }
@@ -977,8 +1312,9 @@ public sealed class JobEngine : IDisposable
         }
 
         // §7.6 矩阵单源：不允许的 cell 记 SKIPPED + 原因（不失败整个 job）。
-        var availability = _actions.GetAvailability(repo).FirstOrDefault(entry => entry.Action == job.Kind);
-        if (availability is null || !availability.MatrixAllowed)
+        var availability = _actions.GetAvailability(repo, RepoActionService.IsOffline(index.Snapshot))
+            .FirstOrDefault(entry => entry.Action == job.Kind);
+        if ((availability is null || !availability.MatrixAllowed) && !(job.Kind == "PULL" && item.PullPlan is not null))
         {
             return (
                 new BatchItemResult(
@@ -1005,7 +1341,8 @@ public sealed class JobEngine : IDisposable
                 cancellationToken,
                 captured => execution = captured,
                 jobId: job.Id,
-                jobItemId: item.Id)
+                jobItemId: item.Id,
+                pullPlan: item.PullPlan)
             .ConfigureAwait(false);
 
         if (commandResult.Ok)
@@ -1014,10 +1351,26 @@ public sealed class JobEngine : IDisposable
                 new BatchItemResult(
                     JobItemStates.Ok,
                     null,
-                    $"{job.Kind} 完成",
+                    execution?.FetchWarning is { Length: > 0 } warning
+                        ? $"{job.Kind} 完成；{warning}"
+                        : $"{job.Kind} 完成",
                     execution?.PreHead,
                     execution?.PostHead,
                     null),
+                execution,
+                repoState);
+        }
+
+        if (cancellationToken.IsCancellationRequested
+            && commandResult.Error?.Code == BridgeErrorCodes.ReconcileUnknown)
+        {
+            return (
+                new BatchItemResult(
+                    JobItemStates.Canceled,
+                    null,
+                    commandResult.Error.Message,
+                    execution?.PreHead,
+                    execution?.PostHead),
                 execution,
                 repoState);
         }
@@ -1092,7 +1445,7 @@ public sealed class JobEngine : IDisposable
         lock (_sync)
         {
             FinalizeJobUnsafe(job);
-            PersistUnsafe();
+            if (!TryPersistUnsafe()) MarkPersistenceFailureUnsafe(job);
         }
 
         Publish(job);
@@ -1107,7 +1460,11 @@ public sealed class JobEngine : IDisposable
         if (!IsTerminal(job.State))
         {
             job.FinishedAt = Now();
-            if (job.Arguments.DryRun)
+            if (job.PersistenceFailure)
+            {
+                job.State = JobStates.Interrupted;
+            }
+            else if (job.Arguments.DryRun)
             {
                 job.State = JobStates.Preview;
             }
@@ -1130,9 +1487,17 @@ public sealed class JobEngine : IDisposable
                         ? JobStates.Partial
                         : JobStates.Failed;
             }
+            job.RecoveryNotificationPending = true;
         }
 
         WriteMissingItemAuditsUnsafe(job);
+    }
+
+    private static void MarkPersistenceFailureUnsafe(JobRecord job)
+    {
+        job.PersistenceFailure = true;
+        job.PreserveOnRestart = true;
+        job.State = JobStates.Interrupted;
     }
 
     private void MarkInterruptedOnShutdown(JobRecord job)
@@ -1154,6 +1519,13 @@ public sealed class JobEngine : IDisposable
     /// </summary>
     private static void MarkInterruptedUnsafe(JobRecord job, string pendingMessage, string runningMessage)
     {
+        if (!IsTerminal(job.State) || job.Items.Any(item =>
+                item.State is JobItemStates.Pending or JobItemStates.Running))
+        {
+            job.PreserveOnRestart = true;
+            job.RecoveryNotificationPending = true;
+        }
+
         if (!IsTerminal(job.State))
         {
             var wasRunning = job.State == JobStates.Running
@@ -1853,7 +2225,8 @@ public sealed class JobEngine : IDisposable
             Actor = actor,
             RequestId = requestId,
             State = JobStates.Pending,
-            CreatedAt = Now()
+            CreatedAt = Now(),
+            SourceWorkspaceRoot = _paths?.Root
         };
 
         for (var index = 0; index < items.Count; index++)
@@ -1867,29 +2240,36 @@ public sealed class JobEngine : IDisposable
         return job;
     }
 
-    private void Enqueue(JobRecord job)
+    private CommandResult? Enqueue(JobRecord job)
     {
         lock (_sync)
         {
+            if (_disposed || _restartQuiescing)
+                return CommandResult.Failure(BridgeErrorCodes.ActionNotAllowed, "应用正在重启，暂不能提交作业");
             _jobs.Add(job);
+            if (!TryPersistUnsafe())
+            {
+                _jobs.Remove(job);
+                return CommandResult.Failure(BridgeErrorCodes.IoError, "无法保存作业记录；作业未受理、未执行，请检查作业目录后重试");
+            }
             PruneJobsUnsafe();
-            PersistUnsafe();
         }
 
         _queue.Writer.TryWrite(job);
+        return null;
     }
 
     private void PruneJobsUnsafe()
     {
-        while (_jobs.Count > MaxRetainedJobs)
+        var ordinaryCount = 0;
+        for (var index = _jobs.Count - 1; index >= 0; index--)
         {
-            var removableIndex = _jobs.FindIndex(job => IsTerminal(job.State));
-            if (removableIndex < 0)
-            {
-                return;
-            }
-
-            _jobs.RemoveAt(removableIndex);
+            var job = _jobs[index];
+            var items = job.Items.Select(item => (item.State, item.StartedAt, item.ErrorCode, item.Message));
+            if (!job.RecoveryNotificationPending
+                && !JobStore.MustRetain(job.State, job.PreserveOnRestart, items, job.Kind)
+                && ++ordinaryCount > MaxRetainedJobs)
+                _jobs.RemoveAt(index);
         }
     }
 
@@ -1911,44 +2291,68 @@ public sealed class JobEngine : IDisposable
         "作业不存在或已被历史淘汰：" + jobId,
         new Dictionary<string, object?> { ["jobId"] = jobId });
 
-    private void EnsureLoaded()
+    private CommandResult? ValidateSourceWorkspace(JobRecord job)
     {
-        var loadedNow = false;
-        lock (_sync)
+        var source = job.SourceWorkspaceRoot;
+        var canonical = !string.IsNullOrWhiteSpace(source) && Path.IsPathFullyQualified(source)
+            ? PathPolicy.TryCanonicalize(source)
+            : null;
+        if (canonical is null)
         {
-            if (_loaded)
-            {
-                return;
-            }
-
-            _loaded = true;
-            loadedNow = true;
-            LoadUnsafe();
+            return CommandResult.Failure(
+                BridgeErrorCodes.ActionNotAllowed,
+                "原作业的来源工作区未知，不能重试或撤销；请先人工检查相关仓库",
+                new Dictionary<string, object?> { ["jobId"] = job.Id, ["reason"] = "source_workspace_unknown" });
         }
 
-        if (loadedNow)
+        if (_paths is null)
+            return CommandResult.Failure(_workspaceError!);
+        if (!string.Equals(canonical, _paths.Root, StringComparison.OrdinalIgnoreCase))
         {
-            CleanupTrashOnce();
+            return CommandResult.Failure(
+                BridgeErrorCodes.ActionNotAllowed,
+                "原作业属于其他工作区，不能在当前工作区重试或撤销；请先人工检查并切回原工作区",
+                new Dictionary<string, object?>
+                {
+                    ["jobId"] = job.Id,
+                    ["reason"] = "source_workspace_mismatch",
+                    ["sourceWorkspaceRoot"] = canonical,
+                    ["currentWorkspaceRoot"] = _paths.Root
+                });
         }
+
+        return null;
     }
 
-    private void LoadUnsafe()
+    private static CommandResult JobHistoryUnavailable() =>
+        CommandResult.Failure(BridgeErrorCodes.IoError, "无法读取或保存作业历史；为避免丢失记录，暂不能查询或提交作业");
+
+    private bool EnsureLoaded()
     {
-        IReadOnlyList<StoredJob> stored;
-        try
+        lock (_sync)
         {
-            stored = _store.Load();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-        {
-            HostLog.Warn($"作业历史加载失败（{ex.GetType().Name}）");
-            return;
+            if (!_loaded)
+            {
+                if (!LoadUnsafe()) return false;
+                _loaded = true;
+            }
         }
 
-        var interrupted = 0;
+        FlushRecoveryEvents();
+        return true;
+    }
+
+    private bool LoadUnsafe()
+    {
+        if (!_store.TryLoad(out var stored)) return false;
+
+        var recovered = new List<JobRecord>();
+        var converted = 0;
+        var migrated = false;
         foreach (var entry in stored)
         {
-            var job = FromStored(entry);
+            var job = FromStored(entry, out var jobMigrated);
+            migrated |= jobMigrated;
 
             // “重启不重复执行”（AC-OP-26/P1-5）：RUNNING item → INTERRUPTED；未开始 PENDING item → CANCELED
             // （reason=进程重启未执行），绝不重新入队、也不把未开始项误标 INTERRUPTED。
@@ -1956,26 +2360,38 @@ public sealed class JobEngine : IDisposable
                     item.State is JobItemStates.Pending or JobItemStates.Running))
             {
                 MarkInterruptedUnsafe(job, "进程重启：未开始执行（不重复执行）", "进程重启：执行中断（不重复执行）");
-                interrupted++;
+                converted++;
                 WriteMissingItemAuditsUnsafe(job);
             }
 
+            if (job.RecoveryNotificationPending)
+                recovered.Add(job);
             _jobs.Add(job);
         }
 
         PruneJobsUnsafe();
-        if (interrupted > 0)
+        if (converted > 0)
         {
-            HostLog.Warn($"作业历史加载：{interrupted} 个未完成作业已收敛（RUNNING→INTERRUPTED、PENDING→CANCELED，重启不重复执行）");
+            HostLog.Warn($"作业历史加载：{converted} 个未完成作业已收敛（RUNNING→INTERRUPTED、PENDING→CANCELED，重启不重复执行）");
         }
 
-        if (_jobs.Count > 0)
+        if ((converted > 0 || migrated) && !TryPersistUnsafe())
         {
-            PersistUnsafe();
+            _jobs.Clear();
+            return false;
         }
+
+        foreach (var job in recovered)
+            _pendingRecoveryEvents.Add(ToUpdatedEvent(ToDto(job)));
+        return true;
     }
 
     private void PersistUnsafe()
+    {
+        _ = TryPersistUnsafe();
+    }
+
+    private bool TryPersistUnsafe()
     {
         try
         {
@@ -1985,7 +2401,7 @@ public sealed class JobEngine : IDisposable
                 stored.Add(ToStored(job));
             }
 
-            _store.Save(stored);
+            return _store.TrySave(stored);
         }
         catch (Exception ex) when (ex is IOException
             or UnauthorizedAccessException
@@ -1993,6 +2409,7 @@ public sealed class JobEngine : IDisposable
             or NotSupportedException)
         {
             HostLog.Warn($"作业历史持久化失败（{ex.GetType().Name}）");
+            return false;
         }
     }
 
@@ -2015,15 +2432,22 @@ public sealed class JobEngine : IDisposable
             item.PreHead,
             item.PostHead,
             item.BackupRef,
-            item.Preview)).ToList(),
+            item.Preview,
+            item.ExpectHead,
+            item.BaselineRef,
+            item.PullPlan)).ToList(),
         job.Arguments,
         job.Actor,
         job.RequestId,
         job.Arguments.DryRun,
-        job.CancelRequested);
+        job.CancelRequested,
+        job.SourceWorkspaceRoot,
+        job.PreserveOnRestart,
+        job.RecoveryNotificationPending);
 
-    private static JobRecord FromStored(StoredJob stored)
+    private static JobRecord FromStored(StoredJob stored, out bool migrated)
     {
+        migrated = false;
         var job = new JobRecord
         {
             Id = stored.Id,
@@ -2035,14 +2459,17 @@ public sealed class JobEngine : IDisposable
             Arguments = stored.Arguments ?? DefaultArguments(),
             Actor = stored.Actor,
             RequestId = stored.RequestId,
-            CancelRequested = stored.CancelRequested
+            CancelRequested = stored.CancelRequested,
+            SourceWorkspaceRoot = stored.SourceWorkspaceRoot,
+            PreserveOnRestart = stored.PreserveOnRestart,
+            RecoveryNotificationPending = stored.RecoveryNotificationPending
         };
 
         var index = 0;
         foreach (var item in stored.Items ?? Array.Empty<StoredJobItem>())
         {
             index++;
-            job.Items.Add(new JobItemRecord
+            var restoredItem = new JobItemRecord
             {
                 Id = job.Id + ":" + index.ToString(CultureInfo.InvariantCulture),
                 ComponentId = item.ComponentId,
@@ -2058,8 +2485,34 @@ public sealed class JobEngine : IDisposable
                 BackupRef = item.BackupRef,
                 ExpectHead = item.ExpectHead,
                 BaselineRef = item.BaselineRef,
+                PullPlan = item.PullPlan,
                 Preview = item.Preview || string.Equals(item.State, JobItemStates.Preview, StringComparison.Ordinal)
-            });
+            };
+            if (restoredItem.Message?.Contains(LegacyNotAppliedNote, StringComparison.Ordinal) == true)
+            {
+                restoredItem.Message = restoredItem.Message.Replace(
+                    LegacyNotAppliedNote, UnknownReconcileNote, StringComparison.Ordinal);
+                restoredItem.ErrorCode = BridgeErrorCodes.ReconcileUnknown;
+                migrated = true;
+            }
+            if (restoredItem.Message?.Contains(UnknownReconcileNote, StringComparison.Ordinal) == true
+                && restoredItem.ErrorCode != BridgeErrorCodes.ReconcileUnknown)
+            {
+                restoredItem.ErrorCode = BridgeErrorCodes.ReconcileUnknown;
+                migrated = true;
+            }
+            if (restoredItem.State == JobItemStates.Canceled
+                && restoredItem.ErrorCode == BridgeErrorCodes.ReconcileUnknown)
+            {
+                var message = restoredItem.Message ?? string.Empty;
+                if (!message.Contains(UnknownReconcileNote, StringComparison.Ordinal)
+                    || (!IsRepairKind(job.Kind) && message.Length > 500))
+                {
+                    restoredItem.Message = WithReconcileNote(message, UnknownReconcileNote, IsRepairKind(job.Kind));
+                    migrated = true;
+                }
+            }
+            job.Items.Add(restoredItem);
         }
 
         return job;
@@ -2075,7 +2528,7 @@ public sealed class JobEngine : IDisposable
                 item.State,
                 item.StartedAt,
                 item.FinishedAt,
-                item.ErrorCode,
+                item.State == JobItemStates.Canceled ? null : item.ErrorCode,
                 item.Message,
                 item.PreHead,
                 item.PostHead,
@@ -2106,6 +2559,13 @@ public sealed class JobEngine : IDisposable
     /// <summary>作业级文案（dryRun=预览、取消/中断说明；正常作业为 null 由 UI 自行组合逐仓文案）。</summary>
     private static string? JobMessage(JobRecord job)
     {
+        if (job.PersistenceFailure)
+        {
+            return job.StartedAt is null
+                ? "排队作业已停止，但取消结果保存失败，请检查作业目录并在重启后核对"
+                : "任务结果保存失败：已执行的操作可能已生效，请检查作业目录并人工核对后重试";
+        }
+
         if (job.Arguments.DryRun)
         {
             return $"预览（DRY_RUN）：仅输出逐仓预检结果，未执行、未写入任何仓库/ref（{job.Items.Count} 项）";
@@ -2128,58 +2588,162 @@ public sealed class JobEngine : IDisposable
 
     private void Publish(JobRecord job)
     {
-        var sink = EventSink;
-        if (sink is null)
-        {
-            return;
-        }
-
-        JobDto dto;
+        Action<object>? sink;
+        JobUpdatedEventDto payload;
+        bool pending;
         lock (_sync)
         {
-            dto = ToDto(job);
+            sink = _eventSink;
+            payload = ToUpdatedEvent(ToDto(job));
+            pending = IsTerminal(job.State) && job.RecoveryNotificationPending;
+            if (pending && !_pendingRecoveryEvents.Any(entry => entry.JobId == job.Id))
+                _pendingRecoveryEvents.Add(payload);
+        }
+
+        if (pending) FlushRecoveryEvents();
+        else if (sink is not null) _ = DispatchEvent(sink, payload);
+    }
+
+    private static JobUpdatedEventDto ToUpdatedEvent(JobDto dto) => new(
+        Event: "JOB_UPDATED",
+        JobId: dto.Id,
+        Current: dto,
+        Data: dto,
+        State: dto.State,
+        Total: dto.Total,
+        Cancellable: dto.Cancellable);
+
+    private void FlushRecoveryEvents()
+    {
+        Action<object>? sink;
+        List<JobUpdatedEventDto> events;
+        lock (_sync)
+        {
+            sink = _eventSink;
+            if (sink is null || _pendingRecoveryEvents.Count == 0) return;
+            events = new List<JobUpdatedEventDto>(_pendingRecoveryEvents);
+            _pendingRecoveryEvents.Clear();
+            if (_recoveryDeliveriesInFlight++ == 0)
+                _recoveryDeliveryIdle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         }
 
         try
         {
+            var delivered = new List<string>(events.Count);
+            var failed = new List<JobUpdatedEventDto>();
+            foreach (var payload in events)
+            {
+                if (DispatchEvent(sink, payload)) delivered.Add(payload.JobId);
+                else failed.Add(payload);
+            }
+
+            lock (_sync)
+            {
+                var changed = false;
+                foreach (var jobId in delivered)
+                {
+                    var job = FindJobUnsafe(jobId);
+                    if (job is null || !job.RecoveryNotificationPending) continue;
+                    job.RecoveryNotificationPending = false;
+                    changed = true;
+                }
+                foreach (var payload in failed)
+                {
+                    var job = FindJobUnsafe(payload.JobId);
+                    if (job?.RecoveryNotificationPending == true
+                        && !_pendingRecoveryEvents.Any(entry => entry.JobId == payload.JobId))
+                        _pendingRecoveryEvents.Add(payload);
+                }
+                if (changed) PersistUnsafe();
+            }
+        }
+        finally
+        {
+            lock (_sync)
+            {
+                if (--_recoveryDeliveriesInFlight == 0)
+                    _recoveryDeliveryIdle.TrySetResult();
+            }
+        }
+    }
+
+    private static bool DispatchEvent(Action<object> sink, JobUpdatedEventDto payload)
+    {
+        try
+        {
             // 固定形状（AC-UI-10c②）：{ event, jobId, current, data, state, total, cancellable }；
             // current 与 data 同为 job 快照（data 为 M2b 首版兼容键）。
-            sink(new JobUpdatedEventDto(
-                Event: "JOB_UPDATED",
-                JobId: dto.Id,
-                Current: dto,
-                Data: dto,
-                State: dto.State,
-                Total: dto.Total,
-                Cancellable: dto.Cancellable));
+            sink(payload);
+            return true;
         }
         catch (Exception ex)
         {
             // UI 已关闭/回调异常不影响作业执行。
             HostLog.Warn($"JOB_UPDATED 推送失败：{ex.GetType().Name}");
-        }
-    }
-
-    // ------------------------------------------------------------------ .trash 清理
-
-    private void CleanupTrashOnce()
-    {
-        if (Interlocked.Exchange(ref _trashCleanupStarted, 1) != 0)
-        {
-            return;
-        }
-
-        try
-        {
-            _batch.CleanupTrash();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-        {
-            HostLog.Warn($"清理 .trash 失败（{ex.GetType().Name}）");
+            return false;
         }
     }
 
     // ------------------------------------------------------------------ 生命周期
+
+    public async Task<bool> PrepareForRestartAsync(CancellationToken cancellationToken)
+    {
+        Task idle;
+        var interrupted = new List<JobRecord>();
+        lock (_sync)
+        {
+            if (_disposed) return false;
+            _restartQuiescing = true;
+            _restartPreparationsInFlight++;
+            foreach (var job in _jobs.Where(entry => !IsTerminal(entry.State)))
+            {
+                MarkInterruptedUnsafe(job, "应用重启：未开始执行（不自动重跑）", "应用重启：执行中断，结果未知，请先人工核对");
+                interrupted.Add(job);
+                job.CancelRequested = true;
+                job.Cts?.Cancel();
+            }
+            idle = _activeJobIdle.Task;
+        }
+
+        try
+        {
+            await idle.ConfigureAwait(false);
+            bool persisted;
+            lock (_sync)
+            {
+                foreach (var job in _jobs)
+                    WriteMissingItemAuditsUnsafe(job);
+                persisted = !_loaded || TryPersistUnsafe();
+                foreach (var job in interrupted)
+                    _pendingRecoveryEvents.Add(ToUpdatedEvent(ToDto(job)));
+            }
+            FlushRecoveryEvents();
+            return persisted && !cancellationToken.IsCancellationRequested;
+        }
+        finally
+        {
+            lock (_sync)
+            {
+                _restartPreparationsInFlight--;
+            }
+        }
+    }
+
+    public void ResumeAfterRestartFailure()
+    {
+        lock (_sync)
+        {
+            if (!_disposed && _restartPreparationsInFlight == 0 && _activeJobIdle.Task.IsCompleted)
+                _restartQuiescing = false;
+        }
+    }
+
+    private static TaskCompletionSource CompletedSource()
+    {
+        var source = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        source.SetResult();
+        return source;
+    }
 
     public void Dispose()
     {
@@ -2210,7 +2774,7 @@ public sealed class JobEngine : IDisposable
 
             try
             {
-                PersistUnsafe();
+                if (_loaded) PersistUnsafe();
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -2269,6 +2833,14 @@ public sealed class JobEngine : IDisposable
 
         public string? RequestId { get; init; }
 
+        public string? SourceWorkspaceRoot { get; init; }
+
+        public bool PreserveOnRestart { get; set; }
+
+        public bool RecoveryNotificationPending { get; set; }
+
+        public bool PersistenceFailure { get; set; }
+
         public List<JobItemRecord> Items { get; } = new();
 
         public CancellationTokenSource? Cts { get; set; }
@@ -2305,6 +2877,8 @@ public sealed class JobEngine : IDisposable
 
   /// <summary>CREATE 基线 ref（AC-OP-25，可审计/撤销依据）。</summary>
   public string? BaselineRef { get; set; }
+
+        public StoredPullPlan? PullPlan { get; set; }
 
         /// <summary>dryRun 预检 item 标记（state=PREVIEW 时为 true）。</summary>
         public bool Preview { get; set; }

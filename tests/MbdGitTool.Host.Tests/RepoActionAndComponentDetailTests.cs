@@ -23,7 +23,7 @@ public sealed class RepoActionServiceTests
             ["DIRTY"] = "NYCYY",
             ["AHEAD"] = "NYCNY",
             ["BEHIND"] = "YYCNN",
-            ["DIVERGED"] = "NYCNN",
+            ["DIVERGED"] = "YYCNN",
             ["DETACHED_TAG"] = "NYCNN",
             ["DETACHED_COMMIT"] = "NYCNN",
             ["NO_UPSTREAM"] = "NYNNY",
@@ -32,7 +32,7 @@ public sealed class RepoActionServiceTests
             ["IN_PROGRESS"] = "NNNNN",
             ["INVALID"] = "NNNNN",
             ["MISSING"] = "NNNNN",
-            ["UNKNOWN"] = "NYNNN"
+            ["UNKNOWN"] = "NYCCN"
         };
 
     [Theory]
@@ -51,7 +51,7 @@ public sealed class RepoActionServiceTests
         var actions = new[] { "PULL", "FETCH", "CHKOUT", "COMMIT", "PUSH" };
         var expectedEffective = string.Concat(actions.Select((action, index) =>
         {
-            if (!availability[index].MatrixAllowed) return "N";
+            if (expected[index] == 'N') return "N";
             return expected[index] == 'C' || action is "COMMIT" or "PUSH" ? "C" : "Y";
         }));
         Assert.Equal(expectedEffective, actual);

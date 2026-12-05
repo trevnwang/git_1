@@ -90,8 +90,7 @@ public sealed class HostCommandRouterTests
             new CountsDto(components.Length, components.Length, 0));
         Assert.True(JsonSerializer.Serialize(new { id = "test", ok = true, data = snapshot }, WebJson).Length >
             HostCommandRouter.MaxResponseBytes);
-        typeof(SnapshotService).GetField("_current", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .SetValue(snapshots, snapshot);
+        PublishSnapshot(snapshots, snapshot);
         using var router = new HostCommandRouter(config, snapshots);
         var collected = new System.Collections.Generic.List<string>();
         string? token = null;
@@ -159,8 +158,7 @@ public sealed class HostCommandRouterTests
         var component = new ComponentDto("large", "SYNCED", 1, new string('x', HostCommandRouter.MaxResponseBytes), null,
             false, Array.Empty<string>(), Array.Empty<RepoDto>());
         var snapshot = new SnapshotDto("local", null, null, "2026-01-01", new[] { component });
-        typeof(SnapshotService).GetField("_current", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .SetValue(snapshots, snapshot);
+        PublishSnapshot(snapshots, snapshot);
         using var router = new HostCommandRouter(config, snapshots);
         var result = await CallAsync(router, "getSnapshotPage", new { });
         Assert.Equal(BridgeErrorCodes.ResponseTooLarge, result.Error!.Code);
@@ -175,8 +173,7 @@ public sealed class HostCommandRouterTests
             new ComponentDto($"large-{i}", "SYNCED", 1, new string('x', 30000), null, false,
                 Array.Empty<string>(), Array.Empty<RepoDto>())).ToArray();
         var snapshot = new SnapshotDto("local", null, null, "2026-01-01", components);
-        typeof(SnapshotService).GetField("_current", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .SetValue(snapshots, snapshot);
+        PublishSnapshot(snapshots, snapshot);
         using var router = new HostCommandRouter(config, snapshots);
         var result = await CallAsync(router, "getSnapshotPage", new { limit = 100 });
         Assert.True(result.Ok, result.Error?.Message);
@@ -372,6 +369,8 @@ public sealed class HostCommandRouterTests
     {
         using var ws = new TempWorkspace();
         var impl = ws.Dir("CF100A_Demo_Impl");
+        TestGit.InitRepo(impl);
+        TestGit.Run(impl, "remote", "add", "origin", "https://example.test/team/CF100A_Demo_Impl.git");
         ws.CreateFile("CF100A_Demo_Impl/README.md", "readme");
         ws.Dir("misc");
 
@@ -408,8 +407,8 @@ public sealed class HostCommandRouterTests
             router,
             "getCommits",
             new { componentId = "CF100A_Demo", repoType = "IMPL", skip = 0, take = 5 });
-        Assert.False(commits.Ok);
-        Assert.Equal(BridgeErrorCodes.GitFailed, commits.Error!.Code);
+        Assert.True(commits.Ok);
+        Assert.Empty(Assert.IsType<CommitsPageDto>(commits.Data).Items);
 
         var opened = await CallAsync(
             router,
@@ -454,6 +453,10 @@ public sealed class HostCommandRouterTests
         var badParams = await CallAsync(router, "getRepoTree", "not-an-object");
         Assert.Equal(BridgeErrorCodes.InvalidArgument, badParams.Error!.Code);
     }
+
+    private static void PublishSnapshot(SnapshotService snapshots, SnapshotDto snapshot) =>
+        typeof(SnapshotService).GetMethod("PublishUnsafe", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(snapshots, new object[] { snapshot });
 
     private static HostCommandRouter CreateMockRouter()
     {

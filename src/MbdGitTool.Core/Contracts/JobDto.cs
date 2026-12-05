@@ -45,8 +45,13 @@ public sealed record JobItemDto(
   string? ExpectHead = null,
   string? BaselineRef = null);
 
-/// <summary><c>getJobs</c> 响应：<c>{ jobs: JobDto[] }</c>（按创建时间倒序，最多 <c>limit</c> 条）。</summary>
-public sealed record JobsDto(IReadOnlyList<JobDto> Jobs);
+/// <summary><c>getJobs</c> 响应：当前页、筛选后总数、下一页 offset，以及全量活动/历史计数。</summary>
+public sealed record JobsDto(
+    IReadOnlyList<JobDto> Jobs,
+    int Total = 0,
+    int? NextOffset = null,
+    int ActiveTotal = 0,
+    int HistoryTotal = 0);
 
 /// <summary>
 /// <c>runBatch</c> 响应：<c>{ jobId, accepted, total, skipped }</c>。

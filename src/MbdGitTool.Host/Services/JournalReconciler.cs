@@ -9,8 +9,8 @@ namespace MbdGitTool.Host.Services;
 
 /// <summary>
 /// 单条 journal 条目的 reconcile 结果（供 HostCommandRouter 映射到任务中心/诊断）。
-/// <para><see cref="Status"/> ∈ <see cref="JournalReconciler.NotApplied"/>（HEAD 与写前一致，可安全重试）/
-/// <see cref="JournalReconciler.UnknownApplied"/>（HEAD 已变化，不猜测成功，提示人工核对）。</para>
+/// <para>当前 journal 缺少证明操作未执行的证据，未收口条目均为
+/// <see cref="JournalReconciler.UnknownApplied"/>，需要人工核对。</para>
 /// </summary>
 public sealed record JournalReconcileResult(
     string EntryId,
@@ -26,13 +26,13 @@ public sealed record JournalReconcileResult(
 /// <summary>reconcile 汇总：逐条结果 + 两个分支计数（诊断/测试断言用）。</summary>
 public sealed record JournalReconcileReport(IReadOnlyList<JournalReconcileResult> Items)
 {
-    /// <summary>STARTED 未收口条目总数。</summary>
+    /// <summary>本次处理的未收口及历史更正条目总数。</summary>
     public int Total => Items.Count;
 
-    /// <summary>HEAD 与写前一致（未应用，可安全重试）的条目数。</summary>
+    /// <summary>有证据证明未应用的条目数（保留兼容字段）。</summary>
     public int NotApplied => Count(JournalReconciler.NotApplied);
 
-    /// <summary>HEAD 已变化（无法证明未应用）的条目数。</summary>
+    /// <summary>无法证明未应用的条目数。</summary>
     public int UnknownApplied => Count(JournalReconciler.UnknownApplied);
 
     private int Count(string status)
@@ -53,11 +53,11 @@ public sealed record JournalReconcileReport(IReadOnlyList<JournalReconcileResult
 /// <summary>
 /// 启动 reconcile（FR-SAFE-04 / NFR-REL-03 / ADR D-026 M2b-2b）：
 /// <list type="number">
-/// <item>扫描 <see cref="OperationJournal.ReadUnresolved"/>（STARTED 无 DONE/FAILED，说明进程在 git 写期间被杀）；</item>
-/// <item>读取该仓当前 HEAD：<c>HEAD == preHead</c> → <see cref="NotApplied"/>（可安全重试）；
-/// <c>HEAD != preHead</c>（含仓已不存在）→ <see cref="UnknownApplied"/>（不猜成功，提示核对）；</item>
-/// <item>每条写 1 行审计 <c>action=RECONCILE</c>（含 jobId/jobItemId 关联，可在任务中心审计口径下检索），
-/// 并给 journal 追加 RECONCILED 防止下次重复判定；</item>
+/// <item>扫描 journal 中未收口的 STARTED，以及旧版仅凭 HEAD 判为 NOT_APPLIED 的条目；</item>
+/// <item>读取该仓当前 HEAD 作为核对信息；HEAD 一致不能证明其他引用、工作区或远端未变化，
+/// 故未收口条目判定为 <see cref="UnknownApplied"/>（不猜成功，提示核对）；</item>
+/// <item>追加 RECONCILED 后持久化 <c>action=RECONCILE</c> 审计并在 journal 确认；
+/// 中途崩溃时按 journal ID 补写或去重，保留 jobId/jobItemId 关联；</item>
 /// <item><b>绝不修改仓库</b>（只读 <c>git rev-parse HEAD</c>）。</item>
 /// </list>
 /// </summary>
@@ -66,10 +66,10 @@ public sealed class JournalReconciler
     /// <summary>reconcile 审计动作名（operation_log.action 扩展值）。</summary>
     public const string ReconcileAction = "RECONCILE";
 
-    /// <summary>HEAD 与写前一致：写操作未应用（可安全重试）。</summary>
+    /// <summary>有证据证明写操作未应用（保留兼容值）。</summary>
     public const string NotApplied = "NOT_APPLIED";
 
-    /// <summary>HEAD 已变化：无法证明未应用（不猜测成功，需人工核对）。</summary>
+    /// <summary>无法证明未应用（不猜测成功，需人工核对）。</summary>
     public const string UnknownApplied = "UNKNOWN_APPLIED";
 
     private readonly OperationJournal _journal;
@@ -97,32 +97,58 @@ public sealed class JournalReconciler
         _observer = observer;
     }
 
-    /// <summary>执行一次 reconcile（不抛异常：单条失败只告警并继续；返回逐条判定）。</summary>
+    /// <summary>执行一次 reconcile；无法读取或保存恢复结果时抛出异常以阻止后续写操作。</summary>
     public JournalReconcileReport Reconcile()
     {
-        IReadOnlyList<JournalEntry> unresolved;
+        IReadOnlyList<JournalEntry> entries;
         try
         {
-            unresolved = _journal.ReadUnresolved();
+            entries = _journal.ReadAll();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
             HostLog.Warn($"启动 reconcile 读取 journal 失败（{ex.GetType().Name}）");
-            return new JournalReconcileReport(Array.Empty<JournalReconcileResult>());
+            throw;
         }
 
-        if (unresolved.Count == 0)
+        var latest = new Dictionary<string, JournalEntry>(StringComparer.Ordinal);
+        foreach (var entry in entries)
+        {
+            latest[entry.Id] = entry;
+        }
+
+        var candidates = new List<JournalEntry>();
+        HashSet<string>? recordedAuditIds = null;
+        foreach (var entry in latest.Values)
+        {
+            if (entry.Status == OperationJournal.StatusStarted
+                || (entry.Status == OperationJournal.StatusReconciled
+                    && entry.ReconcileStatus == NotApplied))
+            {
+                candidates.Add(entry);
+            }
+            else if (entry.Status == OperationJournal.StatusReconciled
+                && entry.ReconcileStatus == UnknownApplied)
+            {
+                EnsureAuditRecorded(entry, ref recordedAuditIds);
+                Observe(new JournalReconcileResult(
+                    entry.Id, entry.Action, entry.ComponentId, entry.RepoType, entry.JobId,
+                    entry.JobItemId, UnknownApplied, entry.PreHead, entry.CurrentHead));
+            }
+        }
+
+        if (candidates.Count == 0)
         {
             return new JournalReconcileReport(Array.Empty<JournalReconcileResult>());
         }
 
-        var results = new List<JournalReconcileResult>(unresolved.Count);
-        foreach (var entry in unresolved)
+        var results = new List<JournalReconcileResult>(candidates.Count);
+        foreach (var entry in candidates)
         {
             JournalReconcileResult result;
             try
             {
-                result = ReconcileEntry(entry);
+                result = ReconcileEntry(entry, ref recordedAuditIds);
             }
             catch (Exception ex) when (ex is IOException
                 or UnauthorizedAccessException
@@ -130,26 +156,18 @@ public sealed class JournalReconciler
                 or InvalidOperationException
                 or NotSupportedException)
             {
-                // 单条失败：不猜测成功，也不阻断其它条目；journal 保持 STARTED 待下次启动重试。
                 HostLog.Warn($"启动 reconcile 单条失败（{ex.GetType().Name}）：{entry.Id}");
-                continue;
+                throw;
             }
 
             results.Add(result);
-            try
-            {
-                _observer?.Invoke(result);
-            }
-            catch (Exception ex)
-            {
-                HostLog.Warn($"reconcile 结果回调失败（{ex.GetType().Name}）");
-            }
+            Observe(result);
         }
 
         if (results.Count > 0)
         {
             HostLog.Warn(
-                $"启动 reconcile 完成：{results.Count} 条未完成 journal（NOT_APPLIED="
+                $"启动 reconcile 完成：{results.Count} 条 journal（NOT_APPLIED="
                 + results.FindAll(item => item.Status == NotApplied).Count
                 + "，UNKNOWN_APPLIED="
                 + results.FindAll(item => item.Status == UnknownApplied).Count
@@ -159,36 +177,28 @@ public sealed class JournalReconciler
         return new JournalReconcileReport(results);
     }
 
-    private JournalReconcileResult ReconcileEntry(JournalEntry entry)
+    private void Observe(JournalReconcileResult result) => _observer?.Invoke(result);
+
+    private JournalReconcileResult ReconcileEntry(JournalEntry entry, ref HashSet<string>? recordedAuditIds)
     {
         var localPath = ResolveLocalPath(entry);
         var currentHead = localPath is null ? null : ReadCurrentHead(localPath);
 
-        // 只按“当前 HEAD 是否仍等于写前 HEAD”判定；两者都为 null 也视为未应用（例如 CLONE 未开始）。
-        var unchanged = string.Equals(
-            currentHead ?? string.Empty,
-            entry.PreHead ?? string.Empty,
-            StringComparison.OrdinalIgnoreCase);
-        var status = unchanged ? NotApplied : UnknownApplied;
-        var errorCode = unchanged ? null : BridgeErrorCodes.ReconcileUnknown;
+        // HEAD 不能证明远端、其他引用或工作区没有变化。
+        const string status = UnknownApplied;
+        const string errorCode = BridgeErrorCodes.ReconcileUnknown;
 
-        _audit.Record(
-            action: ReconcileAction,
-            componentId: entry.ComponentId,
-            repoType: entry.RepoType,
-            state: "UNKNOWN",
-            preHead: entry.PreHead,
-            postHead: currentHead,
-            ok: unchanged,
-            errorCode: errorCode,
-            durationMs: 0,
-            actor: "journal-reconciler",
-            requestId: entry.Id,
-            jobId: entry.JobId,
-            jobItemId: entry.JobItemId,
-            result: status);
+        if (!_journal.Reconcile(entry, status, currentHead, errorCode))
+            throw new IOException("无法保存写前 journal 的恢复结果");
 
-        _journal.Reconcile(entry, status, currentHead, errorCode);
+        EnsureAuditRecorded(entry with
+        {
+            Status = OperationJournal.StatusReconciled,
+            ReconcileStatus = status,
+            CurrentHead = currentHead,
+            ErrorCode = errorCode,
+            AuditRecorded = false
+        }, ref recordedAuditIds);
 
         return new JournalReconcileResult(
             EntryId: entry.Id,
@@ -200,6 +210,32 @@ public sealed class JournalReconciler
             Status: status,
             PreHead: entry.PreHead,
             CurrentHead: currentHead);
+    }
+
+    private void EnsureAuditRecorded(JournalEntry entry, ref HashSet<string>? recordedAuditIds)
+    {
+        if (entry.AuditRecorded) return;
+        recordedAuditIds ??= _audit.ReadReconcileAuditIds();
+        if (!recordedAuditIds.Contains(entry.Id) && !_audit.Record(
+            action: ReconcileAction,
+            componentId: entry.ComponentId,
+            repoType: entry.RepoType,
+            state: "UNKNOWN",
+            preHead: entry.PreHead,
+            postHead: entry.CurrentHead,
+            ok: false,
+            errorCode: BridgeErrorCodes.ReconcileUnknown,
+            durationMs: 0,
+            actor: "journal-reconciler",
+            requestId: entry.Id,
+            jobId: entry.JobId,
+            jobItemId: entry.JobItemId,
+            result: UnknownApplied,
+            requireJsonl: true))
+            throw new IOException("无法保存恢复审计，请检查审计文件");
+        recordedAuditIds.Add(entry.Id);
+        if (!_journal.MarkReconcileAuditRecorded(entry))
+            throw new IOException("无法确认恢复审计，请检查写前 journal");
     }
 
     /// <summary>journal 记录的目标路径优先；缺失时按 componentId+repoType 从当前快照解析（只读）。</summary>

@@ -415,7 +415,7 @@ public sealed class M2b2BackupRefTests : IDisposable
         Assert.Contains(newStamp, refs, StringComparison.Ordinal);
 
         // 远端（bare）不含 backup ref（清理只删本地；SYNC 备份 ref 从不上推）。
-        var remoteRefs = TestGit.Capture(bareRemote, "for-each-ref", "--format=%(refname)", "refs/backup/");
+        var remoteRefs = TestGit.CaptureBare(bareRemote, "for-each-ref", "--format=%(refname)", "refs/backup/");
         Assert.Equal(string.Empty, remoteRefs);
     }
 
@@ -503,6 +503,59 @@ public sealed class M2b2BackupRefTests : IDisposable
         var cleanupPage = audit.GetOperationLog(new GetOperationLogParams(Action: "CLEANUP_RETENTION"));
         Assert.True(cleanupPage.Ok, cleanupPage.Error?.Code);
         Assert.Single(Assert.IsType<OperationLogPageDto>(cleanupPage.Data).Items);
+    }
+
+    [Fact]
+    public async Task RetentionService_KeepsUnreviewedRecloneBackupAndCleansUnrelatedTrash()
+    {
+        var config = TestAudit.NewConfig(_workspace.Root);
+        const string component = "CF100A_Demo";
+        const string repoName = component + "_Impl";
+        const string jobId = "interrupted-reclone";
+        var now = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+        new JobStore(config).Save(new[]
+        {
+            new StoredJob(jobId, "RECLONE", "INTERRUPTED", now, now, now,
+                new[] { new StoredJobItem(component, "IMPL", repoName, "INTERRUPTED", now, now,
+                    BridgeErrorCodes.ReconcileUnknown, "请人工核对", null, null, null) },
+                null, "tester", "request", SourceWorkspaceRoot: _workspace.Root, PreserveOnRestart: true)
+        });
+        var journal = new OperationJournal(config);
+        var entry = journal.Begin("RECLONE", component, "IMPL", null,
+            Path.Combine(_workspace.Root, repoName), jobId, jobId + ":1");
+        Assert.NotNull(entry);
+        var original = entry with { Ts = DateTime.UtcNow.AddDays(-31).ToString("O", CultureInfo.InvariantCulture) };
+        Assert.True(journal.Reconcile(original, JournalReconciler.UnknownApplied, null));
+        var protectedBackup = Path.Combine(_workspace.Root, ".trash", DaysAgo(31), repoName);
+        var unrelated = Path.Combine(_workspace.Root, ".trash", DaysAgo(32), "Other_Impl");
+        Directory.CreateDirectory(protectedBackup);
+        Directory.CreateDirectory(unrelated);
+        File.WriteAllText(Path.Combine(protectedBackup, "original.txt"), "important");
+        File.WriteAllText(Path.Combine(unrelated, "old.txt"), "unrelated");
+
+        var retention = new RetentionService(config, new OperationAuditService(config), journal: journal);
+        await retention.RunAsync(writeAudit: false);
+
+        Assert.True(File.Exists(Path.Combine(protectedBackup, "original.txt")));
+        Assert.False(Directory.Exists(unrelated));
+    }
+
+    [Fact]
+    public async Task RetentionService_KeepsTrashWhenUnknownLegacyOperationHasNoIdentity()
+    {
+        var config = TestAudit.NewConfig(_workspace.Root);
+        var journal = new OperationJournal(config);
+        var entry = journal.Begin("RECLONE", null, null, null);
+        Assert.NotNull(entry);
+        Assert.True(journal.Reconcile(entry, JournalReconciler.UnknownApplied, null));
+        var backup = Path.Combine(_workspace.Root, ".trash", DaysAgo(31), "unknown-repo");
+        Directory.CreateDirectory(backup);
+        File.WriteAllText(Path.Combine(backup, "original.txt"), "important");
+
+        var retention = new RetentionService(config, new OperationAuditService(config), journal: journal);
+        await retention.RunAsync(writeAudit: false);
+
+        Assert.True(File.Exists(Path.Combine(backup, "original.txt")));
     }
 
     [Fact]

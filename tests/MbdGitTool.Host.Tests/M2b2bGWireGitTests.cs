@@ -172,7 +172,7 @@ public sealed class M2b2bGWireGitTests
         using var root = new TempWorkspace();
         var bare = Path.Combine(root.Root, "repo.git");
         TestGit.Run(root.Root, "init", "--bare", "-q", "--initial-branch=main", bare);
-        TestGit.Run(bare, "config", "http.receivepack", "true");
+        TestGit.RunBare(bare, "config", "http.receivepack", "true");
         var seedRoot = Path.Combine(Path.GetTempPath(), "MbdGitToolTests", "gwire-seed-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(seedRoot);
         try

@@ -156,6 +156,7 @@ public sealed class GitStatusIndex
         IReadOnlyList<string> relativePaths,
         CancellationToken cancellationToken)
     {
+        if (cancellationToken.IsCancellationRequested) return EmptySet;
         var startInfo = new ProcessStartInfo
         {
             FileName = _git.GitExecutable,
@@ -175,33 +176,36 @@ public sealed class GitStatusIndex
         startInfo.Environment["GIT_TERMINAL_PROMPT"] = "0";
         startInfo.Environment["GIT_OPTIONAL_LOCKS"] = "0";
 
-        using var process = new Process { StartInfo = startInfo };
+        WindowsJobProcess process;
         try
         {
-            if (!process.Start())
-            {
-                return EmptySet;
-            }
+            process = WindowsJobProcess.Start(startInfo);
         }
-        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or ArgumentException or IOException)
         {
             HostLog.Warn($"git check-ignore 启动失败：{ex.GetType().Name}");
             return EmptySet;
         }
 
+        using var registration = GitProcessRegistry.TrackOwned(process);
         using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutSource.CancelAfter(IgnoreTimeout);
+        using var stopOnCancellation = timeoutSource.Token.Register(() =>
+        {
+            try { process.Terminate(); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { }
+        });
 
         try
         {
-            var stdin = process.StandardInput;
+            var stdoutTask = process.StandardOutput.ReadToEndAsync(timeoutSource.Token);
+            var stderrTask = process.StandardError.ReadToEndAsync(timeoutSource.Token);
+            var stdin = process.StandardInput!;
             await stdin.WriteAsync(string.Join('\0', relativePaths)).ConfigureAwait(false);
             await stdin.WriteAsync('\0').ConfigureAwait(false);
             await stdin.FlushAsync(timeoutSource.Token).ConfigureAwait(false);
             stdin.Close();
 
-            var stdoutTask = process.StandardOutput.ReadToEndAsync(timeoutSource.Token);
-            var stderrTask = process.StandardError.ReadToEndAsync(timeoutSource.Token);
             await process.WaitForExitAsync(timeoutSource.Token).ConfigureAwait(false);
             var stdout = await stdoutTask.ConfigureAwait(false);
             _ = await stderrTask.ConfigureAwait(false);
@@ -216,12 +220,17 @@ public sealed class GitStatusIndex
         }
         catch (OperationCanceledException)
         {
-            KillProcessTree(process);
+            process.Terminate();
             return EmptySet;
         }
         catch (IOException)
         {
-            KillProcessTree(process);
+            process.Terminate();
+            return EmptySet;
+        }
+        catch (Win32Exception)
+        {
+            process.Terminate();
             return EmptySet;
         }
     }
@@ -372,21 +381,6 @@ public sealed class GitStatusIndex
         }
 
         return index + 1 < token.Length ? token[(index + 1)..] : null;
-    }
-
-    private static void KillProcessTree(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-        }
-        catch
-        {
-            // 忽略：进程可能已退出。
-        }
     }
 
     private static string SafeGitError(string stderr)

@@ -15,6 +15,7 @@ import ModalHost from './components/overlays/ModalHost.vue'
 import ConfirmDialog from './components/overlays/ConfirmDialog.vue'
 import ActionDialog from './components/overlays/ActionDialog.vue'
 import BatchDialog from './components/overlays/BatchDialog.vue'
+import PullReviewDialog from './components/overlays/PullReviewDialog.vue'
 import ComponentDrawer from './components/overlays/ComponentDrawer.vue'
 import ContextMenu from './components/overlays/ContextMenu.vue'
 import { useWorkbench } from './stores/workbench'
@@ -36,7 +37,7 @@ function onKeydown(event: KeyboardEvent): void {
     w.closeTopOverlay()
     return
   }
-  if (event.key.toLowerCase() === 'k' && (event.ctrlKey || event.metaKey)) {
+  if (['f', 'k'].includes(event.key.toLowerCase()) && (event.ctrlKey || event.metaKey)) {
     event.preventDefault()
     w.focusSearch()
     return
@@ -66,7 +67,7 @@ function onKeydown(event: KeyboardEvent): void {
 onMounted(() => {
   void w.init()
   void w.loadHostInfo()
-  timer = window.setInterval(() => w.tickNow(), 5_000)
+  timer = window.setInterval(() => w.tickNow(), 1_000)
   window.addEventListener('keydown', onKeydown)
 })
 
@@ -93,5 +94,6 @@ onBeforeUnmount(() => {
     <BatchDialog />
     <ContextMenu />
     <ConfirmDialog />
+    <PullReviewDialog />
   </div>
 </template>

@@ -93,6 +93,7 @@ public sealed class M2b2bComponentBindTests
             GiteaBaseUrl = gwire.BaseUrl,
             GiteaOrg = "RTCRepos",
             GiteaToken = "test-token",
+            AllowInsecureHttp = true,
             AuditRoot = TestAudit.NewRoot(),
             JobsRoot = TestAudit.NewJobsRoot(),
             DatabasePath = TestAudit.NewDatabasePath(),

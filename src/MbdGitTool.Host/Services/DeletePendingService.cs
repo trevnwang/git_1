@@ -66,6 +66,8 @@ public sealed class DeletePendingService
     {
         var dir = PendingDirectory;
         if (dir is null || !Directory.Exists(dir)) return 0;
+        using var pins = BatchOperationService.PinDirectoryAncestors(dir);
+        if (pins is null) return 0;
         var cutoff = DateTime.UtcNow.AddDays(-Math.Max(1, retentionDays));
         var removed = 0;
         foreach (var file in Directory.EnumerateFiles(dir, "*.json"))

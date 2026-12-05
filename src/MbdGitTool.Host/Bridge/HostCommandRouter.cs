@@ -11,6 +11,7 @@ using MbdGitTool.Core.Domain;
 using MbdGitTool.Core.Files;
 using MbdGitTool.Core.Security;
 using MbdGitTool.Host.Services;
+using Microsoft.Data.Sqlite;
 
 namespace MbdGitTool.Host.Bridge;
 
@@ -28,6 +29,14 @@ public sealed class HostCommandRouter : IDisposable
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
+    private static readonly HashSet<string> RecoveryGuardedMethods = new(StringComparer.Ordinal)
+    {
+        "bindComponent", "unbindComponent", "undoCreate", "runRepoAction", "runBatch", "retryFailed",
+        "beginPullReview", "executePullReview",
+        "restoreBackupRef", "cleanupRetention", "repairOperationLog",
+        "markNotificationRead", "clearNotifications", "getBackupReviews", "confirmBackupReview"
+    };
+
     private static readonly IReadOnlyDictionary<string, TimeSpan> Timeouts =
         new Dictionary<string, TimeSpan>(StringComparer.Ordinal)
         {
@@ -35,9 +44,9 @@ public sealed class HostCommandRouter : IDisposable
             ["getSnapshotPage"] = TimeSpan.FromSeconds(120),
             ["completeSnapshotPages"] = TimeSpan.FromSeconds(5),
             ["getConfig"] = TimeSpan.FromSeconds(5),
-            ["saveConfig"] = TimeSpan.FromSeconds(10),
+            ["saveConfig"] = TimeSpan.FromSeconds(60),
             ["testGitea"] = TimeSpan.FromSeconds(45),
-            ["restartApp"] = TimeSpan.FromSeconds(5),
+            ["restartApp"] = TimeSpan.FromSeconds(35),
             ["bindComponent"] = TimeSpan.FromSeconds(45),
             ["unbindComponent"] = TimeSpan.FromSeconds(10),
             ["getComponentManagement"] = TimeSpan.FromSeconds(5),
@@ -58,10 +67,21 @@ public sealed class HostCommandRouter : IDisposable
 
             // M2b 作业/批量：runBatch 仅受理入队（10s），查询/取消/重试均为内存操作（5s）。
             ["runBatch"] = TimeSpan.FromSeconds(10),
+            ["beginPullReview"] = TimeSpan.FromSeconds(10),
+            ["getPullReview"] = TimeSpan.FromSeconds(5),
+            ["setPullReviewChoices"] = TimeSpan.FromSeconds(5),
+            ["executePullReview"] = TimeSpan.FromSeconds(10),
+            ["cancelPullReview"] = TimeSpan.FromSeconds(10),
             ["getJobs"] = TimeSpan.FromSeconds(5),
+            ["getJobsItemPage"] = TimeSpan.FromSeconds(5),
             ["getJob"] = TimeSpan.FromSeconds(5),
             ["cancelJob"] = TimeSpan.FromSeconds(5),
             ["retryFailed"] = TimeSpan.FromSeconds(5),
+            ["getNotifications"] = TimeSpan.FromSeconds(5),
+            ["markNotificationRead"] = TimeSpan.FromSeconds(5),
+            ["clearNotifications"] = TimeSpan.FromSeconds(5),
+            ["getBackupReviews"] = TimeSpan.FromSeconds(10),
+            ["confirmBackupReview"] = TimeSpan.FromSeconds(10),
 
             // M2b-2：审计查询/导出、备份 ref 列表/恢复、保留清理、审计重建（修复历史污染）。
             ["getOperationLog"] = TimeSpan.FromSeconds(10),
@@ -76,41 +96,76 @@ public sealed class HostCommandRouter : IDisposable
     private readonly PathPolicy? _paths;
     private readonly BridgeError? _workspaceError;
     private readonly FileTreeReader _reader = new();
-    private readonly GitStatusIndex _gitStatus;
+    private readonly GitCli? _treeGit;
+    private readonly IProcessLauncher? _treeLauncher;
+    private readonly object _treeCacheSync = new();
+    private TreeGeneration? _treeGeneration;
     private readonly CommitsService _commits;
     private readonly RepoActionService _actions;
     private readonly OperationJournal _journal;
     private readonly OperationAuditService _audit;
+    private readonly NotificationStore? _notificationStore;
+    private readonly NotificationService? _notifications;
     private readonly JobEngine _jobs;
+    private readonly PullReviewService _pullReviews;
     private readonly BackupRefService _backup;
     private readonly RetentionService _retention;
     private readonly ComponentManagementService _management;
     private readonly JobStore _jobStore;
+    private readonly BackupReviewService _backupReviews;
     private readonly DeletePendingService _deletePending;
     private readonly RemoteRefsService _remoteRefs;
     private readonly ComponentDetailService _componentDetail;
     private readonly RepoDetailService _repoDetail;
     private readonly CiStatusService _ci;
     private readonly HostInfoProvider _hostInfo;
-    private readonly RepoTreeService? _repoTree;
-    private readonly WorkspaceTreeService? _workspaceTree;
-    private readonly OpenPathService? _openPath;
     private readonly SemaphoreSlim _ioGate = new(4, 4);
+    private readonly SemaphoreSlim _restartGate = new(1, 1);
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly CancellationTokenSource _startupLifetime = new();
+    private readonly object _requestSync = new();
+    private CancellationTokenSource _requestEpoch = new();
+    private TaskCompletionSource _requestsIdle = CompletedRequestSource();
+    private int _activeRequests;
+    private bool _restartQuiescing;
+    private bool _restartCommitted;
+    private readonly ConfigEditService _configEditor;
+    private readonly Func<CancellationToken, Task<bool>>? _restart;
     private volatile SnapshotIndex? _deliveredIndex;
+    private Action<object>? _eventSink;
+    private volatile bool _notificationWriteFailed;
     private readonly object _snapshotPageLock = new();
     private SnapshotPageSession? _snapshotPageSession;
+    private readonly object _jobItemPageLock = new();
+    private JobItemPageSession? _jobItemPageSession;
     private bool _disposed;
 
     public HostCommandRouter(
         AppConfig config,
         SnapshotService snapshots,
         IProcessLauncher? launcher = null,
-        string? webView2Version = null)
+        string? webView2Version = null,
+        ConfigEditService? configEditor = null,
+        Func<CancellationToken, Task<bool>>? restart = null)
+        : this(config, snapshots, launcher, webView2Version, configEditor, restart, null)
+    {
+    }
+
+    internal HostCommandRouter(
+        AppConfig config,
+        SnapshotService snapshots,
+        IProcessLauncher? launcher,
+        string? webView2Version,
+        ConfigEditService? configEditor,
+        Func<CancellationToken, Task<bool>>? restart,
+        GitCli? treeGit)
     {
         ArgumentNullException.ThrowIfNull(config);
         _snapshots = snapshots ?? throw new ArgumentNullException(nameof(snapshots));
-        _gitStatus = new GitStatusIndex();
+        _configEditor = configEditor ?? new ConfigEditService(_snapshots.Config);
+        _restart = restart;
+        _treeGit = treeGit;
+        _treeLauncher = launcher;
         _commits = new CommitsService();
 
         // 单仓操作（M2）：网络类动作凭据由 token 注入（仅环境变量，不进入参数/日志/响应）；
@@ -122,28 +177,24 @@ public sealed class HostCommandRouter : IDisposable
         // G-P0-2 / AC-OP-33：审计-lite（每次 runRepoAction 成功/失败写 1 行 JSONL；不含 token/output）。
         // M2b-2：同一 OperationAuditService 双写 SQLite operation_log（初始化失败自动降级 JSONL-only）。
         _audit = new OperationAuditService(_snapshots.Config);
+        _notificationStore = _audit.Database is { } notificationDatabase
+            ? new NotificationStore(notificationDatabase)
+            : null;
+        _notifications = _notificationStore is null ? null : new NotificationService(_notificationStore);
+        if (_notifications is not null) _notifications.Changed += OnNotificationsChanged;
+        _snapshots.SnapshotPublished += OnSnapshotPublished;
+        _snapshots.RemoteSyncCompleted += OnRemoteSyncCompleted;
+        if (_snapshots.Current is { } currentSnapshot) OnSnapshotPublished(currentSnapshot);
 
         // M2b-2：备份 ref 列表/恢复（refs/backup/sync/*；恢复前写 refs/backup/restore/* 安全备份）。
         _backup = new BackupRefService(_snapshots.Config, journal: _journal);
 
         // M2b-2：本地保留清理（.trash 30 天 / 备份 ref backup.retentionDays / 审计 auditRetentionDays）。
-        _retention = new RetentionService(_snapshots.Config, _audit, _backup);
+        _retention = new RetentionService(_snapshots.Config, _audit, _backup, journal: _journal);
         _management = new ComponentManagementService(_snapshots.Config);
         _jobStore = new JobStore(_snapshots.Config);
+        _backupReviews = new BackupReviewService(_snapshots.Config, _journal);
         _deletePending = new DeletePendingService(_snapshots.Config);
-
-        // 启动保留清理：后台执行，避免阻塞 Host 首屏（命令 cleanupRetention 可同步触发）。
-        StartupRetention = Task.Run(async () =>
-        {
-            try
-            {
-                await _retention.RunAsync(writeAudit: false).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                HostLog.Warn($"启动保留清理失败（{ex.GetType().Name}）");
-            }
-        });
 
         _remoteRefs = new RemoteRefsService();
 
@@ -160,20 +211,28 @@ public sealed class HostCommandRouter : IDisposable
                 InvalidateCaches();
             },
             journal: _journal, baseline: new BaselineSnapshotService(_snapshots.Config));
+        _jobs.EventSink = OnJobUpdated;
+        _pullReviews = new PullReviewService(_snapshots, _actions, _jobs, _lifetime.Token);
 
         // M2b-2b 启动 reconcile（FR-SAFE-04 / ADR D-026）：异步后台扫描写前 journal 中 STARTED 未收口的
-        // 条目，按当前 HEAD 判定 NOT_APPLIED（可安全重试）/ UNKNOWN_APPLIED（不猜成功，提示核对），
+        // 条目，保守标记 UNKNOWN_APPLIED（HEAD 仅供核对，不能证明操作未执行），
         // 每条写 1 行 action=RECONCILE 审计并回写任务中心 item 文案。只读、绝不修改仓库；失败仅日志。
         StartupReconcile = Task.Run(() =>
         {
             try
             {
+                var recoveredJobs = _jobs.GetJobs(new GetJobsParams(1));
+                if (!recoveredJobs.Ok)
+                    throw new IOException("无法加载和恢复作业历史");
                 var reconciler = new JournalReconciler(
                     _journal,
                     _audit,
                     indexProvider: () => _snapshots.Index,
                     observer: result =>
-                        _jobs.AnnotateReconcile(result.JobId, result.JobItemId, result.Status));
+                    {
+                        _jobs.AnnotateReconcile(result.JobId, result.JobItemId, result.Status);
+                        ObserveNotifications(service => service.ObserveRecovery(result));
+                    });
                 reconciler.Reconcile();
             }
             catch (Exception ex) when (ex is IOException
@@ -183,6 +242,25 @@ public sealed class HostCommandRouter : IDisposable
                 or NotSupportedException)
             {
                 HostLog.Warn($"启动 journal reconcile 失败（{ex.GetType().Name}）");
+                throw;
+            }
+        });
+
+        StartupRetention = Task.Run(async () =>
+        {
+            try
+            {
+                await StartupReconcile.WaitAsync(_startupLifetime.Token).ConfigureAwait(false);
+                _startupLifetime.Token.ThrowIfCancellationRequested();
+                await _retention.RunAsync(writeAudit: false, cancellationToken: _startupLifetime.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                HostLog.Info("启动保留清理已取消并跳过。");
+            }
+            catch (Exception ex)
+            {
+                HostLog.Warn($"启动恢复或保留清理失败，已跳过（{ex.GetType().Name}）");
             }
         });
 
@@ -212,11 +290,13 @@ public sealed class HostCommandRouter : IDisposable
                 new Dictionary<string, object?> { ["root"] = config.WorkspaceRoot });
             return;
         }
-
-        _repoTree = new RepoTreeService(indexProvider, _paths, _reader, _gitStatus);
-        _workspaceTree = new WorkspaceTreeService(indexProvider, _paths, _reader, _gitStatus);
-        _openPath = new OpenPathService(_paths, indexProvider, _gitStatus, launcher);
     }
+
+    private sealed record TreeGeneration(
+        SnapshotIndex Index,
+        RepoTreeService Repo,
+        WorkspaceTreeService Workspace,
+        OpenPathService OpenPath);
 
     /// <summary>是否配置并解析出合法工作区根（openPath/getRepoTree/getWorkspaceTree 前置）。</summary>
     public bool IsWorkspaceAvailable => _paths is not null;
@@ -229,21 +309,20 @@ public sealed class HostCommandRouter : IDisposable
 
     /// <summary>
     /// M2b-2b 启动 journal reconcile 任务（构造时后台执行；诊断/测试可 await 其完成）。
-    /// <para>扫描写前 journal 的 STARTED 未收口条目 → 只读判定 NOT_APPLIED/UNKNOWN_APPLIED →
+    /// <para>扫描写前 journal 的未收口条目及旧判定 → 保守标记 UNKNOWN_APPLIED →
     /// 每条写 1 行 <c>action=RECONCILE</c> 审计 → 关联 job 时回写任务中心 item 文案；不修改仓库。
-    /// 失败仅日志，不抛异常。</para>
+    /// journal 读取失败时任务失败，写操作会被拒绝。</para>
     /// </summary>
     public Task StartupReconcile { get; }
 
     /// <summary>
-    /// M2b 作业事件出口（由 <c>WebViewBridge</c> 在初始化后设置）：参数固定为
-    /// <c>{ event:"JOB_UPDATED", jobId, current:JobDto, data:JobDto, state, total, cancellable }</c>
-    /// 的对象，由桥在 UI 线程序列化后 PostWebMessageAsJson。
+    /// Host 事件出口（由 <c>WebViewBridge</c> 在初始化后设置），包括作业、通知和本地过期事件。
+    /// 由桥在 UI 线程序列化后 PostWebMessageAsJson。
     /// </summary>
     public Action<object>? EventSink
     {
-        get => _jobs.EventSink;
-        set => _jobs.EventSink = value;
+        get => Volatile.Read(ref _eventSink);
+        set => Volatile.Write(ref _eventSink, value);
     }
 
     /// <summary>路由分发（不抛异常：所有失败映射为 <see cref="CommandResult"/>）。</summary>
@@ -266,13 +345,69 @@ public sealed class HostCommandRouter : IDisposable
                 new Dictionary<string, object?> { ["method"] = methodName });
         }
 
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, cancellationToken);
+        var tracked = methodName != "restartApp";
+        CancellationTokenSource linked;
+        var restartCancellation = CancellationToken.None;
+        lock (_requestSync)
+        {
+            if (_disposed || _restartQuiescing || _restartCommitted)
+                return CommandResult.Failure(BridgeErrorCodes.ActionNotAllowed,
+                    "应用正在重启或等待此前未响应的操作结束，暂不能处理请求");
+            if (tracked)
+            {
+                if (_activeRequests++ == 0)
+                    _requestsIdle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                restartCancellation = _requestEpoch.Token;
+                linked = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, restartCancellation, cancellationToken);
+            }
+            else
+            {
+                linked = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, cancellationToken);
+            }
+        }
+        using var linkedLifetime = linked;
         linked.CancelAfter(timeout);
         var stopwatch = Stopwatch.StartNew();
+        var requestTracked = tracked;
+
+        void ReleaseRequest()
+        {
+            lock (_requestSync)
+            {
+                if (!requestTracked) return;
+                requestTracked = false;
+                if (--_activeRequests == 0)
+                    _requestsIdle.TrySetResult();
+            }
+        }
 
         try
         {
-            var result = await DispatchCoreAsync(methodName, parameters, linked.Token).ConfigureAwait(false);
+            if (RecoveryGuardedMethods.Contains(methodName))
+            {
+                try
+                {
+                    await StartupReconcile.WaitAsync(linked.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!StartupReconcile.IsCompleted
+                    && !_lifetime.IsCancellationRequested
+                    && !restartCancellation.IsCancellationRequested
+                    && !cancellationToken.IsCancellationRequested)
+                {
+                    return CommandResult.Failure(BridgeErrorCodes.ActionNotAllowed,
+                        "启动恢复仍在核对上次未完成操作，请稍后重试");
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                    or ArgumentException or InvalidOperationException or NotSupportedException)
+                {
+                    return CommandResult.Failure(BridgeErrorCodes.Internal,
+                        "启动恢复失败，无法安全执行写操作，请查看诊断日志");
+                }
+            }
+
+            var result = methodName == "saveConfig"
+                ? await SaveAndRestartAsync(parameters, linked.Token, ReleaseRequest).ConfigureAwait(false)
+                : await DispatchCoreAsync(methodName, parameters, linked.Token).ConfigureAwait(false);
             stopwatch.Stop();
             HostLog.Info(
                 $"api {methodName} ok={result.Ok} code={result.Error?.Code ?? "<none>"} ms={stopwatch.ElapsedMilliseconds}");
@@ -287,9 +422,12 @@ public sealed class HostCommandRouter : IDisposable
         catch (OperationCanceledException)
         {
             stopwatch.Stop();
-            var message = _lifetime.IsCancellationRequested || cancellationToken.IsCancellationRequested
+            var message = _lifetime.IsCancellationRequested || cancellationToken.IsCancellationRequested || restartCancellation.IsCancellationRequested
                 ? "请求已取消"
                 : $"请求超时：{methodName}";
+            if (RecoveryGuardedMethods.Contains(methodName) || methodName is
+                "saveConfig" or "cancelDeletePending" or "cancelJob" or "exportOperationLog")
+                message += "；结果可能未知，请先人工核对";
             HostLog.Warn($"api {methodName} 取消/超时 ms={stopwatch.ElapsedMilliseconds}");
             return CommandResult.Failure(
                 BridgeErrorCodes.Timeout,
@@ -317,28 +455,273 @@ public sealed class HostCommandRouter : IDisposable
                 $"内部错误（{ex.GetType().Name}）",
                 new Dictionary<string, object?> { ["method"] = methodName });
         }
+        finally
+        {
+            if (tracked) ReleaseRequest();
+        }
+    }
+
+    private async Task<CommandResult> SaveAndRestartAsync(
+        JsonElement? parameters,
+        CancellationToken cancellationToken,
+        Action releaseRequest)
+    {
+        var input = ParseParams<SaveConfigParams>(parameters);
+        await _restartGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            lock (_requestSync)
+            {
+                if (_disposed || _restartQuiescing || _restartCommitted)
+                    return CommandResult.Failure(BridgeErrorCodes.ActionNotAllowed,
+                        "应用正在重启或等待此前未响应的操作结束，暂不能保存配置");
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            var result = await Task.Run(() => _configEditor.Save(input)).ConfigureAwait(false);
+            if (!result.Ok || result.Data is not ConfigSaveResult saved || !saved.RestartRequired)
+                return result;
+
+            releaseRequest();
+            using var restartLifetime = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+            restartLifetime.CancelAfter(Timeouts["restartApp"]);
+            bool restarted;
+            try
+            {
+                restarted = _restart is not null
+                    && await _restart(restartLifetime.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                HostLog.Warn($"配置保存后的重启失败（{ex.GetType().Name}）");
+                restarted = false;
+            }
+
+            if (!restarted)
+                return CommandResult.Failure(BridgeErrorCodes.Internal,
+                    "配置已保存，但自动重启失败；当前进程仍使用旧配置。"
+                    + "若操作未响应，部分功能及重试可能暂不可用；请检查后再试，必要时退出后重新启动",
+                    new Dictionary<string, object?> { ["saved"] = true, ["restartRequired"] = true });
+
+            lock (_requestSync)
+            {
+                _restartCommitted = true;
+                _restartQuiescing = true;
+            }
+            return CommandResult.Success(saved with { Restarting = true });
+        }
+        finally
+        {
+            _restartGate.Release();
+        }
+    }
+
+    private async Task<CommandResult> RestartAppAsync(CancellationToken cancellationToken)
+    {
+        await _restartGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            lock (_requestSync)
+            {
+                if (_disposed || _restartQuiescing || _restartCommitted)
+                    return CommandResult.Failure(BridgeErrorCodes.ActionNotAllowed,
+                        "应用正在重启或等待此前未响应的操作结束，暂不能重启");
+            }
+            if (_restart is null || !await _restart(cancellationToken).ConfigureAwait(false))
+                return CommandResult.Failure(BridgeErrorCodes.Internal,
+                    "无法安全完成重启；当前进程仍使用旧配置，任务可能已中断或无法持久化。"
+                    + "若操作未响应，部分功能及重试可能暂不可用；请检查后再试，必要时退出后重新启动");
+            lock (_requestSync)
+            {
+                _restartCommitted = true;
+                _restartQuiescing = true;
+            }
+            return CommandResult.Success(new { restarting = true });
+        }
+        finally
+        {
+            _restartGate.Release();
+        }
     }
 
     /// <summary>refresh 后清空树/详情/git 注解/提交缓存。</summary>
     public void InvalidateCaches()
     {
-        _repoTree?.InvalidateCaches();
-        _workspaceTree?.InvalidateCaches();
-        _gitStatus.InvalidateAll();
+        // Retiring the generation keeps older in-flight reads from repopulating the current cache.
+        lock (_treeCacheSync) _treeGeneration = null;
         _commits.InvalidateAll();
+    }
+
+    public async Task<bool> PrepareForRestartAsync(CancellationToken cancellationToken)
+    {
+        await Task.Yield();
+        CancellationTokenSource requestEpoch;
+        Task requestsIdle;
+        lock (_requestSync)
+        {
+            if (_disposed || _restartQuiescing || _restartCommitted) return false;
+            _restartQuiescing = true;
+            requestEpoch = _requestEpoch;
+            requestsIdle = _requestsIdle.Task;
+        }
+        requestEpoch.Cancel();
+        _startupLifetime.Cancel();
+        try
+        {
+            await Task.WhenAll(requestsIdle, StartupRetention, StartupReconcile)
+                .WaitAsync(cancellationToken).ConfigureAwait(false);
+            await _pullReviews.StopAsync(cancellationToken).ConfigureAwait(false);
+            if (!await _jobs.PrepareForRestartAsync(cancellationToken).ConfigureAwait(false))
+                return false;
+            return await GitProcessRegistry.StopAndWaitForExitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return false;
+        }
+    }
+
+    public void ResumeAfterRestartFailure()
+    {
+        CancellationTokenSource epoch;
+        Task settled;
+        lock (_requestSync)
+        {
+            if (_disposed || !_restartQuiescing || _restartCommitted) return;
+            epoch = _requestEpoch;
+            settled = Task.WhenAll(_requestsIdle.Task, StartupRetention, StartupReconcile);
+        }
+        if (settled.IsCompleted)
+            ResumeSettledEpoch(epoch);
+        else
+            _ = ResumeWhenSettledAsync(epoch, settled);
+    }
+
+    private async Task ResumeWhenSettledAsync(CancellationTokenSource epoch, Task settled)
+    {
+        try { await settled.ConfigureAwait(false); }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { }
+        ResumeSettledEpoch(epoch);
+    }
+
+    private void ResumeSettledEpoch(CancellationTokenSource epoch)
+    {
+        lock (_requestSync)
+        {
+            if (_disposed || !_restartQuiescing || _restartCommitted || !ReferenceEquals(_requestEpoch, epoch))
+                return;
+        }
+        _jobs.ResumeAfterRestartFailure();
+        lock (_requestSync)
+        {
+            if (_disposed || !_restartQuiescing || _restartCommitted || !ReferenceEquals(_requestEpoch, epoch))
+                return;
+            _requestEpoch = new CancellationTokenSource();
+            _restartQuiescing = false;
+        }
+        epoch.Dispose();
+    }
+
+    private static TaskCompletionSource CompletedRequestSource()
+    {
+        var source = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        source.SetResult();
+        return source;
     }
 
     public void Dispose()
     {
-        if (_disposed)
+        CancellationTokenSource requestEpoch;
+        lock (_requestSync)
         {
-            return;
+            if (_disposed) return;
+            _disposed = true;
+            requestEpoch = _requestEpoch;
         }
-
-        _disposed = true;
         _lifetime.Cancel();
+        requestEpoch.Cancel();
+        _startupLifetime.Cancel();
+        _snapshots.SnapshotPublished -= OnSnapshotPublished;
+        _snapshots.RemoteSyncCompleted -= OnRemoteSyncCompleted;
+        if (_notifications is not null) _notifications.Changed -= OnNotificationsChanged;
+        _pullReviews.Dispose();
         _jobs.Dispose();
         _ioGate.Dispose();
+    }
+
+    private CommandResult AccessNotifications(Func<NotificationStore, CommandResult> action)
+    {
+        try
+        {
+            if (_notificationStore is not null) return action(_notificationStore);
+        }
+        catch (Exception ex) when (ex is SqliteException or IOException or InvalidDataException
+            or UnauthorizedAccessException or InvalidOperationException)
+        {
+            HostLog.Warn($"通知数据库操作失败（{ex.GetType().Name}）");
+        }
+        return CommandResult.Failure(BridgeErrorCodes.Internal, "通知数据库不可用，请检查日志后重试");
+    }
+
+    private async Task<CommandResult?> PrepareNotificationsAsync(CancellationToken cancellationToken)
+    {
+        var jobs = _jobs.GetJobs(new GetJobsParams(1));
+        if (!jobs.Ok) return jobs;
+        var delivered = await _jobs.WaitForRecoveryNotificationsAsync(cancellationToken).ConfigureAwait(false);
+        if (_notificationWriteFailed)
+            return CommandResult.Failure(BridgeErrorCodes.Internal, "部分通知保存失败，请检查日志并重启应用");
+        if (!delivered)
+            return CommandResult.Failure(BridgeErrorCodes.Internal, "任务通知尚未保存，请检查通知数据库后重试");
+        return null;
+    }
+
+    private bool ObserveNotifications(Action<NotificationService> observer, bool retryable = false)
+    {
+        if (_notifications is null) return false;
+        try
+        {
+            observer(_notifications);
+            return true;
+        }
+        catch (Exception ex) when (ex is SqliteException or IOException or InvalidDataException
+            or UnauthorizedAccessException or InvalidOperationException)
+        {
+            if (!retryable) _notificationWriteFailed = true;
+            HostLog.Warn($"通知保存失败（{ex.GetType().Name}）");
+            OnNotificationsChanged();
+            return false;
+        }
+    }
+
+    private void OnSnapshotPublished(SnapshotDto snapshot)
+    {
+        if (snapshot.Freshness?.LocalStale == true)
+            ForwardEvent(new { @event = "LOCAL_FRESHNESS_STALE", generatedAt = snapshot.GeneratedAt });
+        ObserveNotifications(service => service.ObserveSnapshot(snapshot));
+    }
+
+    private void OnRemoteSyncCompleted(RemoteSyncOutcome outcome) =>
+        ObserveNotifications(service =>
+        {
+            if (outcome.Status == RemoteSyncStatus.Success) service.ObserveRemoteSuccess();
+            else service.ObserveRemoteFailure(outcome.Status == RemoteSyncStatus.AuthenticationFailure);
+        });
+
+    private void OnJobUpdated(object payload)
+    {
+        var notificationSaved = true;
+        if (payload is JobUpdatedEventDto job
+            && job.State is "SUCCESS" or "PARTIAL" or "FAILED" or "CANCELED" or "INTERRUPTED" or "PREVIEW")
+            notificationSaved = ObserveNotifications(service => service.ObserveJob(job.Current), retryable: true);
+        ForwardEvent(payload);
+        if (!notificationSaved) throw new InvalidOperationException("任务通知未能持久化");
+    }
+
+    private void OnNotificationsChanged() => ForwardEvent(new { @event = "NOTIFICATIONS_UPDATED" });
+
+    private void ForwardEvent(object payload)
+    {
+        try { EventSink?.Invoke(payload); }
+        catch (InvalidOperationException ex) { HostLog.Warn($"事件推送失败（{ex.GetType().Name}）"); }
     }
 
     private async Task<CommandResult> DispatchCoreAsync(
@@ -523,64 +906,32 @@ public sealed class HostCommandRouter : IDisposable
                     });
                 }
 
-            case "saveConfig":
-                {
-                    var p = ParseParams<SaveConfigParams>(parameters);
-                    var workspace = p.WorkspaceRoot?.Trim();
-                    if (string.IsNullOrWhiteSpace(workspace))
-                        return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "请填写本地工作区根目录");
-                    string fullWorkspace;
-                    try { fullWorkspace = Path.GetFullPath(workspace); }
-                    catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-                    { return CommandResult.Failure(BridgeErrorCodes.PathInvalid, "工作区路径非法"); }
-                    if (!Directory.Exists(fullWorkspace))
-                        return CommandResult.Failure(BridgeErrorCodes.PathInvalid, $"工作区目录不存在：{fullWorkspace}");
-                    var root = Path.GetPathRoot(fullWorkspace);
-                    if (string.Equals(fullWorkspace.TrimEnd('\\'), root?.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
-                        return CommandResult.Failure(BridgeErrorCodes.PathInvalid, "工作区不能是磁盘根目录");
-
-                    var baseUrl = p.GiteaBaseUrl?.Trim();
-                    var org = p.GiteaOrg?.Trim();
-                    if (string.IsNullOrWhiteSpace(baseUrl) != string.IsNullOrWhiteSpace(org))
-                        return CommandResult.Failure(BridgeErrorCodes.GiteaConfigInvalid, "Gitea 地址与组织必须同时填写或同时留空");
-                    if (!string.IsNullOrWhiteSpace(baseUrl))
-                    {
-                        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) || (uri.Scheme != "http" && uri.Scheme != "https"))
-                            return CommandResult.Failure(BridgeErrorCodes.GiteaConfigInvalid, "Gitea 地址必须是 http/https URL");
-                        if (uri.Scheme == "http" && !p.AllowInsecureHttp && (!string.IsNullOrWhiteSpace(p.Token) || _snapshots.Config.GiteaToken is not null))
-                            return CommandResult.Failure(BridgeErrorCodes.GiteaInsecureHttp, "HTTP Gitea 必须显式勾选“允许不安全 HTTP”，否则拒绝发送 Token");
-                    }
-
-                    var config = new AppConfig
-                    {
-                        WorkspaceRoot = fullWorkspace,
-                        GiteaBaseUrl = string.IsNullOrWhiteSpace(baseUrl) ? null : baseUrl.TrimEnd('/'),
-                        GiteaOrg = string.IsNullOrWhiteSpace(org) ? null : org,
-                        AllowInsecureHttp = p.AllowInsecureHttp,
-                    };
-                    if (!AppConfig.Save(config, p.Token, p.ClearToken))
-                        return CommandResult.Failure(BridgeErrorCodes.Internal, "配置保存失败（检查 %LOCALAPPDATA% 是否可写）");
-                    HostLog.Info($"配置已保存：workspace={fullWorkspace} gitea={config.GiteaBaseUrl ?? "<unset>"} org={config.GiteaOrg ?? "<unset>"} token={(p.ClearToken ? "<cleared>" : string.IsNullOrWhiteSpace(p.Token) ? "<unchanged>" : "<saved>")}");
-                    return CommandResult.Success(new { saved = true, restartRequired = true, configPath = AppConfig.DefaultConfigPath });
-                }
-
             case "testGitea":
                 {
                     var p = ParseParams<TestGiteaParams>(parameters);
                     var baseUrl = p.GiteaBaseUrl?.Trim() ?? _snapshots.Config.GiteaBaseUrl;
                     var org = p.GiteaOrg?.Trim() ?? _snapshots.Config.GiteaOrg;
                     var token = string.IsNullOrWhiteSpace(p.Token) ? _snapshots.Config.GiteaToken : p.Token.Trim();
+                    var allowInsecureHttp = _configEditor.EffectiveAllowInsecureHttp(p.AllowInsecureHttp);
                     if (string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(org))
                         return CommandResult.Failure(BridgeErrorCodes.GiteaConfigInvalid, "请先填写 Gitea 地址与组织");
+                    if (Uri.TryCreate(baseUrl, UriKind.Absolute, out var testUri)
+                        && testUri.Scheme == Uri.UriSchemeHttp
+                        && !allowInsecureHttp
+                        && !string.IsNullOrWhiteSpace(token))
+                        return CommandResult.Failure(BridgeErrorCodes.GiteaInsecureHttp,
+                            "HTTP Gitea 必须显式允许不安全 HTTP 才能发送凭据");
                     try
                     {
-                        var client = new GiteaClient(baseUrl, org, token);
+                        var client = new GiteaClient(baseUrl, org, token, allowInsecureHttp: allowInsecureHttp);
                         var repos = await client.GetOrgReposAsync(cancellationToken).ConfigureAwait(false);
                         return CommandResult.Success(new { reachable = true, repoCount = repos.Count, baseUrl, org });
                     }
                     catch (GiteaApiException ex)
                     {
                         var code = ex.StatusCode is 401 or 403 ? BridgeErrorCodes.AuthFailed : BridgeErrorCodes.RemoteNotFound;
+                        if (code == BridgeErrorCodes.AuthFailed)
+                            ObserveNotifications(service => service.ObserveRemoteFailure(authenticationFailure: true));
                         return CommandResult.Failure(new BridgeError(code, $"Gitea 连接失败（HTTP {ex.StatusCode}）：{ex.Message}"));
                     }
                     catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
@@ -590,15 +941,7 @@ public sealed class HostCommandRouter : IDisposable
                 }
 
             case "restartApp":
-                {
-                    HostLog.Info("用户请求保存配置后重启应用");
-                    var exe = Environment.ProcessPath;
-                    if (string.IsNullOrWhiteSpace(exe))
-                        return CommandResult.Failure(BridgeErrorCodes.Internal, "无法定位当前程序路径");
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe) { UseShellExecute = true });
-                    System.Windows.Application.Current?.Dispatcher.BeginInvoke(new Action(() => System.Windows.Application.Current.Shutdown()));
-                    return CommandResult.Success(new { restarting = true });
-                }
+                return await RestartAppAsync(cancellationToken).ConfigureAwait(false);
             case "getHostInfo":
                 return CommandResult.Success(_hostInfo.Get());
 
@@ -707,10 +1050,54 @@ public sealed class HostCommandRouter : IDisposable
                     return _jobs.RunBatch(parsed);
                 }
 
+            case "beginPullReview":
+                return _pullReviews.Begin(ParseParams<BeginPullReviewParams>(parameters));
+            case "getPullReview":
+                return _pullReviews.Get(ParseParams<GetPullReviewParams>(parameters));
+            case "setPullReviewChoices":
+                return _pullReviews.SetChoices(ParseParams<SetPullReviewChoicesParams>(parameters));
+            case "executePullReview":
+                return _pullReviews.Execute(ParseParams<PullReviewIdParams>(parameters));
+            case "cancelPullReview":
+                return await _pullReviews.CancelAsync(ParseParams<PullReviewIdParams>(parameters), cancellationToken)
+                    .ConfigureAwait(false);
+
             case "getJobs":
                 {
                     var parsed = ParseParams<GetJobsParams>(parameters);
                     return _jobs.GetJobs(parsed);
+                }
+
+            case "getJobsItemPage":
+                {
+                    var args = ParseParams<JobItemPageParams>(parameters);
+                    if (args.Offset < 0 || args.ItemOffset < 0 || args.ItemLimit is < 1 or > 100
+                        || args.SnapshotId is { Length: 0 })
+                        return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "任务逐仓分页参数无效");
+                    var segment = args.Segment?.Trim().ToLowerInvariant();
+                    if (args.SnapshotId is null)
+                    {
+                        if (args.ItemOffset != 0)
+                            return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "任务逐仓分页必须从第 0 项开始");
+                        var result = _jobs.GetJobs(new GetJobsParams(1, args.Offset, segment));
+                        if (!result.Ok) return result;
+                        if (result.Data is not JobsDto { Jobs.Count: 1 } jobs)
+                            return CommandResult.Failure(BridgeErrorCodes.ConcurrentChange, "任务列表已发生变化，请重新加载");
+                        lock (_jobItemPageLock)
+                        {
+                            _jobItemPageSession = new JobItemPageSession(Guid.NewGuid().ToString("N"), jobs, args.Offset, segment);
+                            return GetJobItemPage(_jobItemPageSession, args.ItemOffset, args.ItemLimit);
+                        }
+                    }
+                    lock (_jobItemPageLock)
+                    {
+                        var session = _jobItemPageSession;
+                        if (session is null || session.Id != args.SnapshotId)
+                            return CommandResult.Failure(BridgeErrorCodes.ConcurrentChange, "任务逐仓分页已失效，请重新加载");
+                        if (session.Offset != args.Offset || session.Segment != segment)
+                            return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "任务逐仓分页参数发生变化");
+                        return GetJobItemPage(session, args.ItemOffset, args.ItemLimit);
+                    }
                 }
 
             case "getJob":
@@ -858,6 +1245,64 @@ public sealed class HostCommandRouter : IDisposable
                     return CommandResult.Success(summary);
                 }
 
+            case "getBackupReviews":
+                {
+                    var parsed = ParseParams<BackupReviewPageParams>(parameters);
+                    if (parsed.Limit is < 1 or > 200 || parsed.Offset < 0)
+                        return CommandResult.Failure(BridgeErrorCodes.InvalidArgument,
+                            "备份核对分页参数无效：limit 必须为 1–200，offset 不能为负数");
+                    var items = await _backupReviews.GetReviewsAsync(cancellationToken).ConfigureAwait(false);
+                    return GetBackupReviewPage(items, parsed.Offset, parsed.Limit);
+                }
+
+            case "confirmBackupReview":
+                {
+                    var parsed = ParseParams<ConfirmBackupReviewParams>(parameters);
+                    if (parsed.Confirm != true)
+                        return CommandResult.Failure(BridgeErrorCodes.ConfirmRequired,
+                            "请先人工核对操作及相关备份，并明确确认");
+                    if (string.IsNullOrWhiteSpace(parsed.Id))
+                        return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "缺少待核对操作 id");
+                    await _backupReviews.ConfirmAsync(parsed.Id, cancellationToken).ConfigureAwait(false);
+                    return CommandResult.Success(new { reviewed = true });
+                }
+
+            case "getNotifications":
+                {
+                    var parsed = ParseParams<GetNotificationsParams>(parameters);
+                    if (parsed.Limit is < 1 or > 200 || parsed.Offset < 0)
+                        return CommandResult.Failure(BridgeErrorCodes.InvalidArgument,
+                            "通知分页参数无效：limit 必须为 1–200，offset 不能为负数");
+                    var unavailable = await PrepareNotificationsAsync(cancellationToken).ConfigureAwait(false);
+                    if (unavailable is not null) return unavailable;
+                    return AccessNotifications(store =>
+                        CommandResult.Success(store.GetPage(parsed.Limit, parsed.Offset)));
+                }
+
+            case "markNotificationRead":
+                {
+                    var parsed = ParseParams<MarkNotificationReadParams>(parameters);
+                    if (parsed.Id is <= 0)
+                        return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "通知 id 必须为正数");
+                    var unavailable = await PrepareNotificationsAsync(cancellationToken).ConfigureAwait(false);
+                    if (unavailable is not null) return unavailable;
+                    return AccessNotifications(store =>
+                    {
+                        if (parsed.Id is not { } id)
+                            return CommandResult.Success(new { updated = store.MarkAllRead() });
+                        return store.MarkRead(id)
+                            ? CommandResult.Success(new { updated = 1 })
+                            : CommandResult.Failure(BridgeErrorCodes.NotFound, "通知不存在");
+                    });
+                }
+
+            case "clearNotifications":
+                {
+                    var unavailable = await PrepareNotificationsAsync(cancellationToken).ConfigureAwait(false);
+                    if (unavailable is not null) return unavailable;
+                    return AccessNotifications(store => CommandResult.Success(new { cleared = store.Clear() }));
+                }
+
             case "getRemoteRefs":
                 {
                     await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
@@ -923,7 +1368,9 @@ public sealed class HostCommandRouter : IDisposable
                     await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
                     var parsed = ParseParams<GetRepoTreeParams>(parameters);
                     return await RunIoAsync(
-                            () => _repoTree!.GetTreeAsync(parsed, cancellationToken),
+                            () => ReadTreeAsync(
+                                generation => generation.Repo.GetTreeAsync(parsed, cancellationToken),
+                                cancellationToken),
                             cancellationToken)
                         .ConfigureAwait(false);
                 }
@@ -939,7 +1386,9 @@ public sealed class HostCommandRouter : IDisposable
                     await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
                     var parsed = ParseParams<GetWorkspaceTreeParams>(parameters);
                     return await RunIoAsync(
-                            () => _workspaceTree!.GetTreeAsync(parsed, cancellationToken),
+                            () => ReadTreeAsync(
+                                generation => generation.Workspace.GetTreeAsync(parsed, cancellationToken),
+                                cancellationToken),
                             cancellationToken)
                         .ConfigureAwait(false);
                 }
@@ -955,7 +1404,7 @@ public sealed class HostCommandRouter : IDisposable
                     await EnsureSnapshotAsync(cancellationToken).ConfigureAwait(false);
                     var parsed = ParseParams<OpenPathParams>(parameters);
                     return await RunIoAsync(
-                            () => _openPath!.OpenAsync(parsed, cancellationToken),
+                            () => GetTreeGeneration().OpenPath.OpenAsync(parsed, cancellationToken),
                             cancellationToken)
                         .ConfigureAwait(false);
                 }
@@ -965,6 +1414,44 @@ public sealed class HostCommandRouter : IDisposable
                     BridgeErrorCodes.UnknownMethod,
                     $"未知方法：{method}",
                     new Dictionary<string, object?> { ["method"] = method });
+        }
+    }
+
+    private TreeGeneration GetTreeGeneration()
+    {
+        lock (_treeCacheSync)
+        {
+            var index = _snapshots.Index;
+            if (_treeGeneration is null || !ReferenceEquals(_treeGeneration.Index, index))
+            {
+                var annotations = new GitStatusIndex(_treeGit);
+                Func<SnapshotIndex> indexProvider = () => index;
+                _treeGeneration = new TreeGeneration(
+                    index,
+                    new RepoTreeService(indexProvider, _paths!, _reader, annotations),
+                    new WorkspaceTreeService(indexProvider, _paths!, _reader, annotations),
+                    new OpenPathService(_paths!, indexProvider, annotations, _treeLauncher));
+            }
+
+            return _treeGeneration;
+        }
+    }
+
+    private async Task<CommandResult> ReadTreeAsync(
+        Func<TreeGeneration, Task<CommandResult>> read,
+        CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var generation = GetTreeGeneration();
+            var result = await read(generation).ConfigureAwait(false);
+            lock (_treeCacheSync)
+            {
+                if (ReferenceEquals(_treeGeneration, generation)
+                    && ReferenceEquals(_snapshots.Index, generation.Index))
+                    return result;
+            }
         }
     }
 
@@ -1207,6 +1694,27 @@ public sealed class HostCommandRouter : IDisposable
         };
     }
 
+    private sealed record BackupReviewPageParams(int Limit = 50, int Offset = 0);
+    private sealed record ConfirmBackupReviewParams(string? Id = null, bool? Confirm = null);
+    private sealed record BackupReviewPageDto(IReadOnlyList<BackupReviewDto> Items, int Total, int? NextOffset);
+
+    private static CommandResult GetBackupReviewPage(IReadOnlyList<BackupReviewDto> items, int offset, int limit)
+    {
+        var count = Math.Min(limit, Math.Max(0, items.Count - offset));
+        while (true)
+        {
+            var end = offset + count;
+            var page = new BackupReviewPageDto(items.Skip(offset).Take(count).ToArray(),
+                items.Count, end < items.Count ? end : null);
+            // Reserve room for the bridge envelope and even a maximally escaped request ID.
+            if (JsonSerializer.Serialize(page, JsonOptions).Length <= MaxResponseBytes - 6 * MaxRequestBodyBytes - 1024)
+                return CommandResult.Success(page);
+            if (count <= 1)
+                return CommandResult.Failure(BridgeErrorCodes.ResponseTooLarge, "单条备份核对记录过大，无法分页传输");
+            count /= 2;
+        }
+    }
+
     private sealed record SnapshotPageParams(string? SnapshotId = null, int Offset = 0, int Limit = 100, bool Refresh = false);
     private sealed record SnapshotPageDto(string SnapshotId, int Total, int Offset, int? NextOffset, SnapshotDto Snapshot);
 
@@ -1239,6 +1747,51 @@ public sealed class HostCommandRouter : IDisposable
             }
             if (count <= 1)
                 return CommandResult.Failure(BridgeErrorCodes.ResponseTooLarge, "单个组件或快照元数据过大，无法分页传输");
+            count /= 2;
+        }
+    }
+
+    private sealed record JobItemPageParams(
+        string? SnapshotId = null, int Offset = 0, string? Segment = null, int ItemOffset = 0, int ItemLimit = 100);
+    private sealed record JobItemPageDto(
+        string SnapshotId, int Total, int? NextOffset, int ActiveTotal, int HistoryTotal,
+        JobDto Job, int ItemOffset, int? NextItemOffset);
+
+    private sealed class JobItemPageSession(string id, JobsDto page, int offset, string? segment)
+    {
+        public string Id { get; } = id;
+        public JobsDto Page { get; } = page;
+        public int Offset { get; } = offset;
+        public string? Segment { get; } = segment;
+        public int NextItemOffset { get; set; }
+        public bool Complete { get; set; }
+    }
+
+    private CommandResult GetJobItemPage(JobItemPageSession session, int offset, int limit)
+    {
+        if (session.Complete || offset != session.NextItemOffset)
+            return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "任务逐仓分页顺序无效，请重新加载");
+        var job = session.Page.Jobs[0];
+        var total = job.Items.Count;
+        var count = Math.Min(limit, total - offset);
+        while (true)
+        {
+            var next = offset + count;
+            var page = new JobItemPageDto(
+                session.Id, session.Page.Total, session.Page.NextOffset, session.Page.ActiveTotal, session.Page.HistoryTotal,
+                job with { Items = job.Items.Skip(offset).Take(count).ToArray() }, offset, next < total ? next : null);
+            if (JsonSerializer.Serialize(page, JsonOptions).Length <= MaxResponseBytes / 2)
+            {
+                session.NextItemOffset = next;
+                session.Complete = next == total;
+                if (session.Complete) _jobItemPageSession = null;
+                return CommandResult.Success(page);
+            }
+            if (count <= 1)
+            {
+                _jobItemPageSession = null;
+                return CommandResult.Failure(BridgeErrorCodes.ResponseTooLarge, "单个逐仓结果或任务信息过大，无法分页传输");
+            }
             count /= 2;
         }
     }

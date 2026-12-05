@@ -53,7 +53,12 @@ public sealed class GiteaClient
     private readonly string _owner;
     private readonly string? _token;
 
-    public GiteaClient(string baseUrl, string owner, string? token, HttpClient? httpClient = null)
+    public GiteaClient(
+        string baseUrl,
+        string owner,
+        string? token,
+        HttpClient? httpClient = null,
+        bool allowInsecureHttp = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(baseUrl);
         ArgumentException.ThrowIfNullOrWhiteSpace(owner);
@@ -68,6 +73,9 @@ public sealed class GiteaClient
         {
             throw new ArgumentException("Gitea BaseUrl 不是合法的 HTTP(S) 地址。", nameof(baseUrl));
         }
+
+        if (apiBase.Scheme == Uri.UriSchemeHttp && _token is not null && !allowInsecureHttp)
+            throw new ArgumentException("HTTP Gitea 必须显式允许不安全 HTTP 才能发送凭据。", nameof(baseUrl));
 
         _apiBase = apiBase;
     }

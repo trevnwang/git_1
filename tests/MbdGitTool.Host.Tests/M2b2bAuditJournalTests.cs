@@ -18,7 +18,7 @@ namespace MbdGitTool.Host.Tests;
 /// M2b-2b：审计回退/回填/重建（FR-OP-09 / ADR D-026 P1-4）+ 写前 journal/崩溃 reconcile（FR-SAFE-04）。
 /// <para>覆盖：SQLite 不可用 → fallback.jsonl → 重启回填并清空；DB 缺行从 JSONL 回填；查询/导出合并
 /// pending fallback；repairOperationLog 重建计数；journal STARTED→DONE/FAILED 收口；模拟强杀（STARTED
-/// 无终态）后 reconcile 的 NOT_APPLIED/UNKNOWN_APPLIED 两分支且仓库零改动；审计每动作恰 1 行
+/// 无终态）后 reconcile 保守判为 UNKNOWN_APPLIED 且仓库零改动；审计每动作恰 1 行
 /// （RECONCILE 额外行允许、job 行不重复）。</para>
 /// </summary>
 public sealed class M2b2bAuditJournalTests
@@ -321,7 +321,7 @@ public sealed class M2b2bAuditJournalTests
     }
 
     [Fact]
-    public async Task SingleRepoAction_Exception_WritesJournalFailed_AndRethrows()
+    public async Task SingleRepoAction_Exception_RecordsUnknownResult_AndRethrows()
     {
         using var fixture = GitRemoteFixture.Create();
         var config = TestAudit.NewConfig(fixture.Root);
@@ -339,8 +339,9 @@ public sealed class M2b2bAuditJournalTests
         var lines = journal.ReadAll();
         Assert.Equal(2, lines.Count);
         Assert.Equal(OperationJournal.StatusStarted, lines[0].Status);
-        Assert.Equal(OperationJournal.StatusFailed, lines[1].Status);
-        Assert.Equal(BridgeErrorCodes.Internal, lines[1].ErrorCode);
+        Assert.Equal(OperationJournal.StatusReconciled, lines[1].Status);
+        Assert.Equal(JournalReconciler.UnknownApplied, lines[1].ReconcileStatus);
+        Assert.Equal(BridgeErrorCodes.ReconcileUnknown, lines[1].ErrorCode);
         Assert.Equal(0, journal.CountUnresolved());
         var auditLine = Assert.Single(ReadJsonl(config));
         using var document = JsonDocument.Parse(auditLine);
@@ -348,10 +349,77 @@ public sealed class M2b2bAuditJournalTests
         Assert.Equal(BridgeErrorCodes.Internal, document.RootElement.GetProperty("errorCode").GetString());
     }
 
-    // ------------------------------------------------------------------ 崩溃 reconcile（两分支）
+    // ------------------------------------------------------------------ 崩溃 reconcile
 
     [Fact]
-    public void Reconcile_HeadUnchanged_MarksNotApplied_WritesOneReconcileAudit_AndLeavesRepoUntouched()
+    public void Reconcile_CheckoutChangesBranchWithoutMovingHead_MarksUnknownApplied()
+    {
+        using var workspace = new TempWorkspace();
+        var repo = workspace.Dir("repo");
+        TestGit.InitRepo(repo);
+        File.WriteAllText(Path.Combine(repo, "file.txt"), "base");
+        TestGit.CommitAll(repo, "base");
+        TestGit.Run(repo, "branch", "other");
+
+        var config = TestAudit.NewConfig(workspace.Root);
+        var journal = new OperationJournal(config);
+        var head = GitRemoteFixture.Head(repo);
+        journal.Begin("CHKOUT", "CF100A_Demo", "IMPL", head, repo);
+
+        TestGit.Run(repo, "checkout", "-q", "other");
+        Assert.Equal(head, GitRemoteFixture.Head(repo));
+        Assert.Equal("other", GitRemoteFixture.Branch(repo));
+
+        var report = new JournalReconciler(journal, new OperationAuditService(config)).Reconcile();
+
+        Assert.Equal(0, report.NotApplied);
+        Assert.Equal(1, report.UnknownApplied);
+        Assert.Equal(JournalReconciler.UnknownApplied, Assert.Single(report.Items).Status);
+        Assert.Equal(0, journal.CountUnresolved());
+        Assert.Equal("other", GitRemoteFixture.Branch(repo));
+    }
+
+    [Fact]
+    public void Reconcile_FetchUpdatesRemoteTrackingWithoutMovingHead_MarksUnknownApplied()
+    {
+        using var fixture = GitRemoteFixture.Create();
+        fixture.CommitAndPushFromA("remote ahead");
+        var config = TestAudit.NewConfig(fixture.Root);
+        var journal = new OperationJournal(config);
+        var head = GitRemoteFixture.Head(fixture.CloneB);
+        var trackingBefore = TestGit.Capture(fixture.CloneB, "rev-parse", "refs/remotes/origin/main");
+        journal.Begin("FETCH", "CF100A_Demo", "IMPL", head, fixture.CloneB);
+
+        TestGit.Run(fixture.CloneB, "fetch", "-q", "origin");
+        Assert.Equal(head, GitRemoteFixture.Head(fixture.CloneB));
+        Assert.NotEqual(trackingBefore, TestGit.Capture(fixture.CloneB, "rev-parse", "refs/remotes/origin/main"));
+
+        var report = new JournalReconciler(journal, new OperationAuditService(config)).Reconcile();
+
+        Assert.Equal(0, report.NotApplied);
+        Assert.Equal(1, report.UnknownApplied);
+        Assert.Equal(JournalReconciler.UnknownApplied, Assert.Single(report.Items).Status);
+    }
+
+    [Fact]
+    public void Reconcile_MissingPreAndCurrentHead_MarksUnknownApplied()
+    {
+        using var workspace = new TempWorkspace();
+        var repo = workspace.Dir("repo");
+        TestGit.InitRepo(repo);
+        var config = TestAudit.NewConfig(workspace.Root);
+        var journal = new OperationJournal(config);
+        journal.Begin("PUSH", "CF100A_Demo", "IMPL", null, repo);
+
+        var report = new JournalReconciler(journal, new OperationAuditService(config)).Reconcile();
+
+        Assert.Equal(0, report.NotApplied);
+        Assert.Equal(1, report.UnknownApplied);
+        Assert.Equal(JournalReconciler.UnknownApplied, Assert.Single(report.Items).Status);
+    }
+
+    [Fact]
+    public void Reconcile_HeadUnchanged_MarksUnknown_WritesOneReconcileAudit_AndLeavesRepoUntouched()
     {
         using var fixture = GitRemoteFixture.Create();
         var config = TestAudit.NewConfig(fixture.Root);
@@ -367,19 +435,20 @@ public sealed class M2b2bAuditJournalTests
         var report = new JournalReconciler(journal, audit).Reconcile();
 
         Assert.Equal(1, report.Total);
-        Assert.Equal(1, report.NotApplied);
-        Assert.Equal(0, report.UnknownApplied);
-        Assert.Equal(JournalReconciler.NotApplied, report.Items[0].Status);
+        Assert.Equal(0, report.NotApplied);
+        Assert.Equal(1, report.UnknownApplied);
+        Assert.Equal(JournalReconciler.UnknownApplied, report.Items[0].Status);
         Assert.Equal(0, journal.CountUnresolved());
 
-        // reconcile 行：action=RECONCILE / result=NOT_APPLIED / preHead==postHead==当前 HEAD，且不猜成功。
+        // HEAD 一致只作为核对信息，不能证明操作未执行。
         var auditLine = Assert.Single(ReadJsonl(config));
         using (var document = JsonDocument.Parse(auditLine))
         {
             var root = document.RootElement;
             Assert.Equal(JournalReconciler.ReconcileAction, root.GetProperty("action").GetString());
-            Assert.Equal(JournalReconciler.NotApplied, root.GetProperty("result").GetString());
-            Assert.True(root.GetProperty("ok").GetBoolean());
+            Assert.Equal(JournalReconciler.UnknownApplied, root.GetProperty("result").GetString());
+            Assert.False(root.GetProperty("ok").GetBoolean());
+            Assert.Equal(BridgeErrorCodes.ReconcileUnknown, root.GetProperty("errorCode").GetString());
             Assert.Equal(head, root.GetProperty("preHead").GetString());
             Assert.Equal(head, root.GetProperty("postHead").GetString());
         }
@@ -480,14 +549,18 @@ public sealed class M2b2bAuditJournalTests
         var item = Assert.Single(job.Items);
         Assert.Equal("INTERRUPTED", item.State);
         Assert.Contains("journal reconcile", item.Message, StringComparison.Ordinal);
-        Assert.Contains(JournalReconciler.NotApplied, item.Message, StringComparison.Ordinal);
+        Assert.Contains(JournalReconciler.UnknownApplied, item.Message, StringComparison.Ordinal);
+        Assert.Contains("人工核对", item.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("HEAD 已变化", item.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("可安全重试", item.Message, StringComparison.Ordinal);
+        Assert.Equal(BridgeErrorCodes.ReconcileUnknown, item.ErrorCode);
 
         // RECONCILE 审计行含 job 关联（任务中心可检索）；原 job item 审计行仍恰 1 行、不重复。
         var reconcilePage = Assert.IsType<OperationLogPageDto>(
             (await DispatchAsync(router, "getOperationLog", new { action = JournalReconciler.ReconcileAction })).Data);
         Assert.Equal(1, reconcilePage.Total);
         var reconcileRow = Assert.Single(reconcilePage.Items);
-        Assert.Equal(JournalReconciler.NotApplied, reconcileRow.Result);
+        Assert.Equal(JournalReconciler.UnknownApplied, reconcileRow.Result);
         Assert.Equal(jobId, reconcileRow.JobId);
         Assert.Equal(jobItemId, reconcileRow.JobItemId);
 
@@ -498,6 +571,479 @@ public sealed class M2b2bAuditJournalTests
         Assert.Single(itemRows, row => row.Action != JournalReconciler.ReconcileAction);
 
         Assert.Equal(head, GitRemoteFixture.Head(fixture.CloneB));
+    }
+
+    [Fact]
+    public async Task Router_InterruptedRetry_RequiresExplicitConfirmationBeforeCreatingJob()
+    {
+        using var workspace = new TempWorkspace();
+        var config = TestAudit.NewConfig(workspace.Root);
+        const string jobId = "job-interrupted";
+        var now = DateTime.UtcNow.ToString("O");
+        new JobStore(config).Save(new[]
+        {
+            new StoredJob(
+                jobId,
+                "FETCH",
+                "INTERRUPTED",
+                now,
+                now,
+                now,
+                new[]
+                {
+                    new StoredJobItem("CF100A_Demo", "IMPL", "CF100A_Demo_Impl", "INTERRUPTED",
+                        now, now, null, "执行中断", null, null, null),
+                    new StoredJobItem("CF100A_Demo", "SIL", "CF100A_Demo_SIL", "OK",
+                        now, now, null, null, null, null, null)
+                },
+                new StoredJobArguments(null, null, null, false, false, false, false, false, false, null),
+                "tester",
+                "req-interrupted",
+                SourceWorkspaceRoot: config.WorkspaceRoot)
+        });
+
+        using var snapshots = new SnapshotService(config);
+        using var router = new HostCommandRouter(config, snapshots, new RecordingLauncher());
+
+        var blocked = await DispatchAsync(router, "retryFailed", new { jobId });
+        Assert.False(blocked.Ok);
+        Assert.Equal(BridgeErrorCodes.ConfirmRequired, blocked.Error!.Code);
+        Assert.Contains("核对", blocked.Error.Message, StringComparison.Ordinal);
+        var jobsBeforeConfirm = Assert.IsType<JobsDto>((await DispatchAsync(router, "getJobs", null)).Data);
+        Assert.Single(jobsBeforeConfirm.Jobs);
+
+        var confirmed = await DispatchAsync(router, "retryFailed", new { jobId, confirmUnknown = true });
+        Assert.True(confirmed.Ok, confirmed.Error?.Message);
+        var retried = Assert.IsType<RetryFailedResultDto>(confirmed.Data);
+        Assert.True(retried.Accepted);
+        Assert.Equal(1, retried.Retried);
+    }
+
+    [Fact]
+    public async Task Router_CrashAfterJournalReconcile_StillWarnsAboutUnknownRunningItem()
+    {
+        using var fixture = GitRemoteFixture.Create();
+        var config = TestAudit.NewConfig(fixture.Root);
+        const string jobId = "job-reconcile-then-crash";
+        const string itemId = jobId + ":1";
+        var head = GitRemoteFixture.Head(fixture.CloneB);
+        var now = DateTime.UtcNow.ToString("O");
+        new JobStore(config).Save(new[]
+        {
+            new StoredJob(
+                jobId, "FETCH", "RUNNING", now, now, null,
+                new[]
+                {
+                    new StoredJobItem("CF100A_Demo", "IMPL", "CF100A_Demo_Impl", "RUNNING",
+                        now, null, null, null, head, null, null)
+                },
+                new StoredJobArguments(null, null, null, false, false, false, false, false, false, null),
+                "tester", "req-reconcile-then-crash")
+        });
+        var journal = new OperationJournal(config);
+        var entry = journal.Begin("FETCH", "CF100A_Demo", "IMPL", head, fixture.CloneB, jobId, itemId);
+        Assert.NotNull(entry);
+        journal.Reconcile(entry, JournalReconciler.UnknownApplied, head);
+
+        using var snapshots = new SnapshotService(config);
+        using var router = new HostCommandRouter(config, snapshots, new RecordingLauncher());
+        await router.StartupReconcile;
+
+        var job = Assert.IsType<JobDto>((await DispatchAsync(router, "getJob", new { jobId })).Data);
+        var item = Assert.Single(job.Items);
+        Assert.Equal("INTERRUPTED", item.State);
+        Assert.Equal(BridgeErrorCodes.ReconcileUnknown, item.ErrorCode);
+        Assert.Contains("人工核对", item.Message, StringComparison.Ordinal);
+        var records = journal.ReadAll().Where(record => record.Id == entry.Id).ToList();
+        Assert.Equal(3, records.Count);
+        Assert.True(records[^1].AuditRecorded);
+        Assert.Single(ReadJsonl(config), line => AuditRequestId(line) == entry.Id);
+    }
+
+    [Fact]
+    public void Reconcile_CrashAfterJournalClosureRecoversMissingAuditOnce()
+    {
+        using var workspace = new TempWorkspace();
+        var journal = new OperationJournal(Path.Combine(workspace.Root, "journal"));
+        var audit = new OperationAuditService(Path.Combine(workspace.Root, "audit"));
+        var entry = journal.Begin("PUSH", "Demo", "IMPL", null);
+        Assert.NotNull(entry);
+        Assert.True(journal.Reconcile(entry, JournalReconciler.UnknownApplied, null));
+
+        new JournalReconciler(journal, audit).Reconcile();
+        Assert.True(File.Exists(audit.FilePath));
+        Assert.Single(File.ReadAllLines(audit.FilePath));
+        new JournalReconciler(journal, audit).Reconcile();
+        Assert.Single(File.ReadAllLines(audit.FilePath));
+    }
+
+    [Fact]
+    public void Reconcile_LeavesAuditRecoverableWhenAuditPathIsUnavailable()
+    {
+        using var workspace = new TempWorkspace();
+        var journal = new OperationJournal(Path.Combine(workspace.Root, "journal"));
+        var auditDirectory = Path.Combine(workspace.Root, "audit");
+        var blockedAuditPath = Path.Combine(auditDirectory, OperationAuditService.AuditFileName);
+        Directory.CreateDirectory(blockedAuditPath);
+        var audit = new OperationAuditService(auditDirectory);
+        var entry = journal.Begin("PUSH", "Demo", "IMPL", null);
+        Assert.NotNull(entry);
+        Assert.True(journal.Reconcile(entry, JournalReconciler.UnknownApplied, null));
+
+        Assert.ThrowsAny<IOException>(() => new JournalReconciler(journal, audit).Reconcile());
+        Directory.Delete(blockedAuditPath);
+        new JournalReconciler(journal, audit).Reconcile();
+        Assert.Single(File.ReadAllLines(audit.FilePath));
+    }
+
+    [Fact]
+    public void Reconcile_RetriesAuditWhenDirectoryCannotBeCreated()
+    {
+        using var workspace = new TempWorkspace();
+        var journal = new OperationJournal(Path.Combine(workspace.Root, "journal"));
+        var blocked = Path.Combine(workspace.Root, "blocked");
+        File.WriteAllText(blocked, "occupied");
+        var audit = new OperationAuditService(Path.Combine(blocked, "audit"));
+        var entry = journal.Begin("PUSH", "Demo", "IMPL", null);
+        Assert.NotNull(entry);
+        Assert.True(journal.Reconcile(entry, JournalReconciler.UnknownApplied, null));
+
+        Assert.Throws<IOException>(() => new JournalReconciler(journal, audit).Reconcile());
+        File.Delete(blocked);
+        new JournalReconciler(journal, audit).Reconcile();
+        Assert.Single(File.ReadAllLines(audit.FilePath));
+    }
+
+    [Fact]
+    public void Reconcile_ExistingAuditIsNotDuplicatedOrResurrectedAfterPruning()
+    {
+        using var workspace = new TempWorkspace();
+        var journal = new OperationJournal(Path.Combine(workspace.Root, "journal"));
+        var audit = new OperationAuditService(Path.Combine(workspace.Root, "audit"));
+        var entry = journal.Begin("PUSH", "Demo", "IMPL", null);
+        Assert.NotNull(entry);
+        Assert.True(journal.Reconcile(entry, JournalReconciler.UnknownApplied, null));
+        audit.Record(JournalReconciler.ReconcileAction, "Demo", "IMPL", "UNKNOWN", null, null,
+            false, BridgeErrorCodes.ReconcileUnknown, 0, requestId: entry.Id,
+            result: JournalReconciler.UnknownApplied);
+
+        new JournalReconciler(journal, audit).Reconcile();
+        Assert.Single(File.ReadAllLines(audit.FilePath));
+        File.Delete(audit.FilePath);
+        new JournalReconciler(journal, audit).Reconcile();
+        Assert.False(File.Exists(audit.FilePath));
+    }
+
+    [Fact]
+    public void Reconcile_LegacyAuditStillInDatabaseIsNotDuplicatedAfterJsonlPruning()
+    {
+        using var workspace = new TempWorkspace();
+        var config = TestAudit.NewConfig(workspace.Root);
+        var journal = new OperationJournal(config);
+        var audit = new OperationAuditService(config);
+        var entry = journal.Begin("PUSH", "Demo", "IMPL", null);
+        Assert.NotNull(entry);
+        Assert.True(journal.Reconcile(entry, JournalReconciler.UnknownApplied, null));
+        Assert.True(audit.Record(JournalReconciler.ReconcileAction, "Demo", "IMPL", "UNKNOWN", null, null,
+            false, BridgeErrorCodes.ReconcileUnknown, 0, requestId: entry.Id,
+            result: JournalReconciler.UnknownApplied));
+        File.Delete(audit.FilePath);
+
+        new JournalReconciler(journal, audit).Reconcile();
+
+        Assert.True(journal.ReadAll().Last(record => record.Id == entry.Id).AuditRecorded);
+        var page = audit.Database!.Query(new OperationLogFilter(Action: JournalReconciler.ReconcileAction));
+        Assert.NotNull(page);
+        Assert.Single(page.Rows);
+        Assert.False(File.Exists(audit.FilePath));
+    }
+
+    [Fact]
+    public void Reconcile_JsonlOnlyRecoveryDoesNotDuplicateDatabaseAuditOnBackfill()
+    {
+        using var workspace = new TempWorkspace();
+        var config = TestAudit.NewConfig(workspace.Root);
+        var journal = new OperationJournal(config);
+        var audit = new OperationAuditService(config);
+        var entry = journal.Begin("PUSH", "Demo", "IMPL", null);
+        Assert.NotNull(entry);
+        Assert.True(journal.Reconcile(entry, JournalReconciler.UnknownApplied, null));
+        Assert.True(audit.Record(JournalReconciler.ReconcileAction, "Demo", "IMPL", "UNKNOWN", null, null,
+            false, BridgeErrorCodes.ReconcileUnknown, 0, requestId: entry.Id,
+            result: JournalReconciler.UnknownApplied));
+        File.Delete(audit.FilePath);
+
+        var jsonlOnly = new OperationAuditService(audit.DirectoryPath);
+        new JournalReconciler(journal, jsonlOnly).Reconcile();
+        var recovered = new OperationAuditService(config);
+
+        var page = recovered.Database!.Query(new OperationLogFilter(Action: JournalReconciler.ReconcileAction));
+        Assert.NotNull(page);
+        Assert.Single(page.Rows);
+    }
+
+    [Fact]
+    public void Reconcile_DatabaseReadFailureStillRecordsDurableJsonl()
+    {
+        using var workspace = new TempWorkspace();
+        var config = TestAudit.NewConfig(workspace.Root);
+        var journal = new OperationJournal(config);
+        var audit = new OperationAuditService(config);
+        var entry = journal.Begin("PUSH", "Demo", "IMPL", null);
+        Assert.NotNull(entry);
+        Assert.True(journal.Reconcile(entry, JournalReconciler.UnknownApplied, null));
+        var databasePath = audit.Database!.FilePath;
+        SqliteConnection.ClearAllPools();
+        File.Delete(databasePath);
+        Directory.CreateDirectory(databasePath);
+        try
+        {
+            new JournalReconciler(journal, audit).Reconcile();
+            Assert.Single(File.ReadAllLines(audit.FilePath));
+            Assert.True(journal.ReadAll().Last(record => record.Id == entry.Id).AuditRecorded);
+        }
+        finally
+        {
+            Directory.Delete(databasePath);
+        }
+
+        var restored = new OperationAuditService(config);
+        var page = restored.Database!.Query(new OperationLogFilter(Action: JournalReconciler.ReconcileAction));
+        Assert.NotNull(page);
+        Assert.Single(page.Rows);
+    }
+
+    [Fact]
+    public void Reconcile_DuplicateDatabaseWritesUseJournalIdentityOnlyForUnknownRecovery()
+    {
+        using var workspace = new TempWorkspace();
+        var audit = new OperationAuditService(TestAudit.NewConfig(workspace.Root));
+        for (var i = 0; i < 2; i++)
+        {
+            Assert.True(audit.Record(JournalReconciler.ReconcileAction, "Demo", "IMPL", "UNKNOWN", null, null,
+                false, BridgeErrorCodes.ReconcileUnknown, 0, requestId: "journal-id",
+                result: JournalReconciler.UnknownApplied));
+            Assert.True(audit.Record("FETCH", "Demo", "IMPL", "UNKNOWN", null, null,
+                true, null, 0, requestId: "shared-request"));
+        }
+
+        var reconcile = audit.Database!.Query(new OperationLogFilter(Action: JournalReconciler.ReconcileAction));
+        var ordinary = audit.Database.Query(new OperationLogFilter(Action: "FETCH"));
+        Assert.NotNull(reconcile);
+        Assert.NotNull(ordinary);
+        Assert.Single(reconcile.Rows);
+        Assert.Equal(2, ordinary.Total);
+    }
+
+    [Fact]
+    public void RepairOperationLog_CountsDuplicateRecoveryAuditsOnlyOnce()
+    {
+        using var workspace = new TempWorkspace();
+        var audit = new OperationAuditService(TestAudit.NewConfig(workspace.Root));
+        for (var i = 0; i < 2; i++)
+            Assert.True(audit.Record(JournalReconciler.ReconcileAction, "Demo", "IMPL", "UNKNOWN", null, null,
+                false, BridgeErrorCodes.ReconcileUnknown, 0, requestId: "journal-id",
+                result: JournalReconciler.UnknownApplied));
+
+        var result = audit.RepairOperationLog(new RepairOperationLogParams(Confirm: true));
+
+        Assert.True(result.Ok, result.Error?.Message);
+        var repaired = Assert.IsType<RepairOperationLogResultDto>(result.Data);
+        Assert.Equal(1, repaired.Inserted);
+        Assert.Equal(2, repaired.Total);
+    }
+
+    [Fact]
+    public void Reconcile_PreviouslyUnknownSingleRepoOperation_RecoversAuditAndReplaysWarning()
+    {
+        using var fixture = GitRemoteFixture.Create();
+        var config = TestAudit.NewConfig(fixture.Root);
+        var journal = new OperationJournal(config);
+        var head = GitRemoteFixture.Head(fixture.CloneB);
+        var entry = journal.Begin("FETCH", "CF100A_Demo", "IMPL", head, fixture.CloneB);
+        Assert.NotNull(entry);
+        journal.Reconcile(entry, JournalReconciler.UnknownApplied, head);
+        var observed = new List<JournalReconcileResult>();
+
+        var reconciler = new JournalReconciler(journal, new OperationAuditService(config), observer: observed.Add);
+        var report = reconciler.Reconcile();
+
+        Assert.Empty(report.Items);
+        Assert.Equal(entry.Id, Assert.Single(observed).EntryId);
+        Assert.Equal(3, journal.ReadAll().Count);
+        Assert.Single(ReadJsonl(config), line => AuditRequestId(line) == entry.Id);
+    }
+
+    [Fact]
+    public async Task Router_ReconcileWarning_IsVisibleWhenPriorJobMessageIsLong()
+    {
+        using var fixture = GitRemoteFixture.Create();
+        var config = TestAudit.NewConfig(fixture.Root);
+        const string jobId = "job-long-message";
+        var head = GitRemoteFixture.Head(fixture.CloneB);
+        var now = DateTime.UtcNow.ToString("O");
+        new JobStore(config).Save(new[]
+        {
+            new StoredJob(
+                jobId, "FETCH", "INTERRUPTED", now, now, now,
+                new[]
+                {
+                    new StoredJobItem("CF100A_Demo", "IMPL", "CF100A_Demo_Impl", "INTERRUPTED",
+                        now, now, null, new string('x', 500), head, null, null)
+                },
+                new StoredJobArguments(null, null, null, false, false, false, false, false, false, null),
+                "tester", "req-long-message")
+        });
+        var journal = new OperationJournal(config);
+        var entry = journal.Begin("FETCH", "CF100A_Demo", "IMPL", head, fixture.CloneB, jobId, jobId + ":1");
+        Assert.NotNull(entry);
+        journal.Reconcile(entry, JournalReconciler.UnknownApplied, head);
+
+        using var snapshots = new SnapshotService(config);
+        using var router = new HostCommandRouter(config, snapshots, new RecordingLauncher());
+        await router.StartupReconcile;
+
+        var job = Assert.IsType<JobDto>((await DispatchAsync(router, "getJob", new { jobId })).Data);
+        var item = Assert.Single(job.Items);
+        Assert.Contains("人工核对", item.Message, StringComparison.Ordinal);
+        Assert.True(item.Message!.Length <= 500);
+    }
+
+    [Fact]
+    public async Task Router_RetryCannotBeAcceptedBeforeStartupReconciliationCompletes()
+    {
+        using var fixture = GitRemoteFixture.Create();
+        var config = TestAudit.NewConfig(fixture.Root);
+        const string jobId = "job-failed-before-restart";
+        var now = DateTime.UtcNow.ToString("O");
+        new JobStore(config).Save(new[]
+        {
+            new StoredJob(
+                jobId, "FETCH", "FAILED", now, now, now,
+                new[]
+                {
+                    new StoredJobItem("CF100A_Demo", "IMPL", "CF100A_Demo_Impl", "FAILED",
+                        now, now, "E_TEST", "需要重试", null, null, null)
+                },
+                new StoredJobArguments(null, null, null, false, false, false, false, false, false, null),
+                "tester", "req-failed-before-restart",
+                SourceWorkspaceRoot: config.WorkspaceRoot)
+        });
+        var journal = new OperationJournal(config);
+        var head = GitRemoteFixture.Head(fixture.CloneB);
+        for (var index = 0; index < 30; index++)
+        {
+            Assert.NotNull(journal.Begin("FETCH", "CF100A_Demo", "IMPL", head, fixture.CloneB));
+        }
+
+        using var snapshots = new SnapshotService(config);
+        using var router = new HostCommandRouter(config, snapshots, new RecordingLauncher());
+        Assert.False(router.StartupReconcile.IsCompleted);
+
+        var retry = await DispatchAsync(router, "retryFailed", new { jobId });
+        if (!router.StartupReconcile.IsCompleted)
+        {
+            Assert.False(retry.Ok);
+            Assert.Equal(BridgeErrorCodes.ActionNotAllowed, retry.Error!.Code);
+            Assert.Contains("恢复", retry.Error.Message, StringComparison.Ordinal);
+        }
+        await router.StartupReconcile;
+        Assert.True(retry.Ok || (await DispatchAsync(router, "retryFailed", new { jobId })).Ok);
+    }
+
+    [Fact]
+    public async Task Router_UnreadableJournal_BlocksWritesAndReportsRecoveryFailure()
+    {
+        using var workspace = new TempWorkspace();
+        var config = TestAudit.NewConfig(workspace.Root);
+        const string jobId = "job-failed-with-unreadable-journal";
+        var now = DateTime.UtcNow.ToString("O");
+        new JobStore(config).Save(new[]
+        {
+            new StoredJob(
+                jobId, "FETCH", "FAILED", now, now, now,
+                new[]
+                {
+                    new StoredJobItem("CF100A_Demo", "IMPL", "CF100A_Demo_Impl", "FAILED",
+                        now, now, "E_TEST", "需要重试", null, null, null)
+                },
+                new StoredJobArguments(null, null, null, false, false, false, false, false, false, null),
+                "tester", "req-unreadable-journal")
+        });
+        var journal = new OperationJournal(config);
+        Assert.NotNull(journal.Begin("FETCH", "CF100A_Demo", "IMPL", null, workspace.Root));
+        using var lockedJournal = new FileStream(
+            journal.FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        using var snapshots = new SnapshotService(config);
+        using var router = new HostCommandRouter(config, snapshots, new RecordingLauncher());
+        await Assert.ThrowsAsync<IOException>(() => router.StartupReconcile);
+
+        var retry = await DispatchAsync(router, "retryFailed", new { jobId });
+        Assert.False(retry.Ok);
+        Assert.Equal(BridgeErrorCodes.Internal, retry.Error!.Code);
+        Assert.Contains("恢复", retry.Error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Router_LegacyHeadOnlyNotApplied_IsCorrectedOnce()
+    {
+        using var fixture = GitRemoteFixture.Create();
+        var config = TestAudit.NewConfig(fixture.Root);
+        const string jobId = "job-legacy";
+        const string jobItemId = jobId + ":1";
+        var head = GitRemoteFixture.Head(fixture.CloneB);
+        var now = DateTime.UtcNow.ToString("O");
+        var legacyJob = new StoredJob(
+                jobId,
+                "PUSH",
+                "INTERRUPTED",
+                now,
+                now,
+                now,
+                new[]
+                {
+                    new StoredJobItem("CF100A_Demo", "IMPL", "CF100A_Demo_Impl", "INTERRUPTED",
+                        now, now, null, "执行中断；journal reconcile: NOT_APPLIED（写前 HEAD 未变化，可安全重试）",
+                        head, null, null)
+                },
+                new StoredJobArguments(null, null, null, false, false, false, false, false, false, null),
+                "tester",
+                "req-legacy");
+        new JobStore(config).Save(new[] { legacyJob });
+        var journal = new OperationJournal(config);
+        var entry = journal.Begin("PUSH", "CF100A_Demo", "IMPL", head, fixture.CloneB, jobId, jobItemId);
+        Assert.NotNull(entry);
+        journal.Reconcile(entry, JournalReconciler.NotApplied, head);
+
+        using var snapshots = new SnapshotService(config);
+        using (var router = new HostCommandRouter(config, snapshots, new RecordingLauncher()))
+        {
+            await router.StartupReconcile;
+            var job = Assert.IsType<JobDto>((await DispatchAsync(router, "getJob", new { jobId })).Data);
+            var item = Assert.Single(job.Items);
+            Assert.Equal(BridgeErrorCodes.ReconcileUnknown, item.ErrorCode);
+            Assert.Contains(JournalReconciler.UnknownApplied, item.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("可安全重试", item.Message, StringComparison.Ordinal);
+            Assert.Equal(item.Message!.IndexOf("journal reconcile:", StringComparison.Ordinal),
+                item.Message.LastIndexOf("journal reconcile:", StringComparison.Ordinal));
+            Assert.Equal(JournalReconciler.UnknownApplied,
+                journal.ReadAll().Last(record => record.Id == entry.Id).ReconcileStatus);
+            Assert.Single(ReadJsonl(config), line => AuditRequestId(line) == entry.Id);
+        }
+
+        // 模拟追加 journal 更正后、任务中心持久化前再次崩溃。
+        new JobStore(config).Save(new[] { legacyJob });
+        using (var router = new HostCommandRouter(config, snapshots, new RecordingLauncher()))
+        {
+            await router.StartupReconcile;
+            Assert.Equal(4, journal.ReadAll().Count(record => record.Id == entry.Id));
+            Assert.Single(ReadJsonl(config), line => AuditRequestId(line) == entry.Id);
+            var job = Assert.IsType<JobDto>((await DispatchAsync(router, "getJob", new { jobId })).Data);
+            var item = Assert.Single(job.Items);
+            Assert.Equal(BridgeErrorCodes.ReconcileUnknown, item.ErrorCode);
+            Assert.Contains(JournalReconciler.UnknownApplied, item.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("可安全重试", item.Message, StringComparison.Ordinal);
+        }
     }
 
     // ------------------------------------------------------------------ job item 写前 journal
@@ -524,14 +1070,13 @@ public sealed class M2b2bAuditJournalTests
         Assert.Equal("SUCCESS", job.State);
 
         var journal = new OperationJournal(config);
-        var lines = journal.ReadAll();
+        var lines = journal.ReadAll().Where(record => record.JobId == accepted.JobId).ToList();
         Assert.Equal(2, lines.Count);
         Assert.Equal(OperationJournal.StatusStarted, lines[0].Status);
         Assert.Equal(OperationJournal.StatusDone, lines[1].Status);
         Assert.Equal("FETCH", lines[0].Action);
         Assert.Equal(accepted.JobId, lines[0].JobId);
         Assert.Equal(accepted.JobId + ":1", lines[0].JobItemId);
-        Assert.Equal(0, journal.CountUnresolved());
 
         var auditLine = Assert.Single(ReadJsonl(config));
         using var document = JsonDocument.Parse(auditLine);
@@ -563,7 +1108,7 @@ public sealed class M2b2bAuditJournalTests
         Assert.Equal("SUCCESS", job.State);
 
         var journal = new OperationJournal(config);
-        var lines = journal.ReadAll();
+        var lines = journal.ReadAll().Where(record => record.JobId == accepted.JobId).ToList();
         Assert.Equal(2, lines.Count);
         Assert.Equal(OperationJournal.StatusStarted, lines[0].Status);
         Assert.Equal(OperationJournal.StatusDone, lines[1].Status);
@@ -573,7 +1118,6 @@ public sealed class M2b2bAuditJournalTests
         Assert.Equal(head, lines[0].PreHead);
         Assert.Equal(accepted.JobId, lines[0].JobId);
         Assert.Equal(accepted.JobId + ":1", lines[0].JobItemId);
-        Assert.Equal(0, journal.CountUnresolved());
 
         // job 行审计仍恰 1 行（RECONCILE 无额外行：journal 已全部收口）。
         var auditLine = Assert.Single(ReadJsonl(config));
@@ -623,6 +1167,12 @@ public sealed class M2b2bAuditJournalTests
         return File.Exists(path)
             ? File.ReadAllLines(path).Where(line => line.Trim().Length > 0).ToList()
             : new List<string>();
+    }
+
+    private static string? AuditRequestId(string line)
+    {
+        using var document = JsonDocument.Parse(line);
+        return document.RootElement.GetProperty("requestId").GetString();
     }
 
     private static void AppendFallback(OperationAuditService service, object line)

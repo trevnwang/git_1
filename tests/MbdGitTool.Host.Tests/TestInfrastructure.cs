@@ -174,6 +174,9 @@ internal static class TestGit
         return stdout.Trim();
     }
 
+    public static string CaptureBare(string gitDirectory, params string[] arguments) =>
+        Capture(gitDirectory, new[] { "--git-dir", gitDirectory }.Concat(arguments).ToArray());
+
     public static void Run(string workingDirectory, params string[] arguments)
     {
         var startInfo = BuildStartInfo(workingDirectory, arguments);
@@ -189,6 +192,9 @@ internal static class TestGit
                 $"git {string.Join(' ', arguments)} 失败（exit={process.ExitCode}）：{stdout}{stderr}");
         }
     }
+
+    public static void RunBare(string gitDirectory, params string[] arguments) =>
+        Run(gitDirectory, new[] { "--git-dir", gitDirectory }.Concat(arguments).ToArray());
 
     /// <summary>执行 git 并写入 stdin（如 <c>update-ref --stdin</c> 批量造 ref）。</summary>
     public static void RunWithInput(string workingDirectory, string input, params string[] arguments)
@@ -293,6 +299,8 @@ internal sealed class GitRemoteFixture : IDisposable
     }
 
     public static string Head(string path) => TestGit.Capture(path, "rev-parse", "HEAD");
+
+    public static string BareHead(string path) => TestGit.CaptureBare(path, "rev-parse", "HEAD");
 
     public static string Branch(string path) => TestGit.Capture(path, "rev-parse", "--abbrev-ref", "HEAD");
 

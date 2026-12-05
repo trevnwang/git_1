@@ -41,7 +41,8 @@ public sealed class ComponentManagementService
             return (false, new BridgeError(BridgeErrorCodes.GiteaConfigInvalid, "未配置 Gitea baseUrl/org，无法纳入组件"), Array.Empty<string>(), null);
         try
         {
-            var client = new GiteaClient(_config.GiteaBaseUrl!, _config.GiteaOrg!, _config.GiteaToken);
+            var client = new GiteaClient(_config.GiteaBaseUrl!, _config.GiteaOrg!, _config.GiteaToken,
+                allowInsecureHttp: _config.AllowInsecureHttp);
             var repos = await client.GetOrgReposAsync(cancellationToken).ConfigureAwait(false);
             var expected = RepoTypes.ToDictionary(type => id + "_" + type, StringComparer.OrdinalIgnoreCase);
             var found = repos.Where(repo => expected.ContainsKey(repo.Name))
@@ -60,6 +61,11 @@ public sealed class ComponentManagementService
         {
             var code = ex.StatusCode is 401 or 403 ? BridgeErrorCodes.AuthFailed : BridgeErrorCodes.RemoteNotFound;
             return (false, new BridgeError(code, $"Gitea 校验失败（HTTP {ex.StatusCode}）"), Array.Empty<string>(), displayName);
+        }
+        catch (ArgumentException)
+        {
+            return (false, new BridgeError(BridgeErrorCodes.GiteaConfigInvalid, "Gitea 连接配置无效或不允许通过 HTTP 发送凭据"),
+                Array.Empty<string>(), displayName);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or InvalidOperationException)
         {

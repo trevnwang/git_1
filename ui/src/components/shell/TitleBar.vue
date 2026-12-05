@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { hasHostBridge } from '../../api'
 import { useWorkbench } from '../../stores/workbench'
 
 const w = useWorkbench()
@@ -58,13 +59,13 @@ function clearSearch(): void {
       工作区 {{ state.workspaceRoot }}
     </span>
     <span v-if="state.mockFallback && state.hostFailed" class="pill src-warn" :title="state.fallbackReason">Mock 回退</span>
-    <span v-if="state.snapshotError && state.source !== 'mock'" class="pill src-warn" :title="state.snapshotError">快照告警</span>
+    <span v-if="state.snapshotError" class="pill src-warn" :title="state.snapshotError">快照告警</span>
     <!-- M2b-2 离线提示（轻量）：仅当快照 source=local 且存在远程错误/离线标记；不伪造在线 -->
     <span
       v-if="state.remoteOffline.offline"
       class="pill offline-pill"
       data-testid="offline-banner"
-      :title="`离线 / 远程不可达：${state.remoteOffline.reason} · FETCH 已禁用`"
+      :title="`离线 / 远程不可达：${state.remoteOffline.reason} · FETCH、PULL 和 SYNC 已禁用`"
     >⏻ 离线/远程不可达</span>
 
     <span class="spacer" />
@@ -75,7 +76,7 @@ function clearSearch(): void {
         type="search"
         data-testid="title-search"
         :value="state.search"
-        placeholder="搜索组件 / 仓库 / 分支 / Tag（Ctrl+K）"
+        placeholder="搜索组件 / 仓库 / 分支 / Tag（Ctrl+F / Ctrl+K）"
         aria-label="搜索组件 / 仓库 / 分支 / Tag"
         @input="onInput"
         @compositionstart="composing = true"
@@ -117,7 +118,7 @@ function clearSearch(): void {
       class="icon-btn"
       data-testid="title-refresh"
       :aria-busy="scanning"
-      :title="scanning ? '正在扫描本地仓库…' : (state.hostLinked ? '从 Host 重新获取快照（大工作区约 10–20s）' : '重新生成 Mock 快照')"
+      :title="scanning ? '正在扫描本地仓库…' : (hasHostBridge() ? '从 Host 重新获取快照（大工作区约 10–20s）' : '重新生成 Mock 快照')"
       aria-label="刷新"
       @click="w.refresh()"
     >{{ scanning ? '◌' : '⟳' }}</button>

@@ -23,7 +23,7 @@ public sealed class M2b2AuditDatabaseTests : IDisposable
         Guid.NewGuid().ToString("N"));
 
     [Fact]
-    public void Initialize_CreatesOperationLogSchemaWithWalAndUserVersion2()
+    public void Initialize_CreatesOperationLogSchemaWithWalAndCurrentVersion()
     {
         var path = Path.Combine(_root, "db", "mbd.db");
         var database = new AuditDatabase(path);
@@ -60,6 +60,33 @@ public sealed class M2b2AuditDatabaseTests : IDisposable
     }
 
     [Fact]
+    public void Initialize_MigratesExistingV2DatabaseWithoutLosingAuditRows()
+    {
+        var path = Path.Combine(_root, "db", "mbd.db");
+        var existing = new AuditDatabase(path);
+        Assert.True(existing.Initialize());
+        Assert.True(existing.Insert(Entry("FETCH", "C1", "IMPL")));
+
+        using (var connection = new SqliteConnection(
+            new SqliteConnectionStringBuilder { DataSource = path }.ToString()))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "DROP TABLE IF EXISTS notification; PRAGMA user_version = 2;";
+            command.ExecuteNonQuery();
+        }
+
+        var migrated = new AuditDatabase(path);
+        Assert.True(migrated.Initialize());
+        Assert.Equal(1, migrated.Count());
+        using var check = new SqliteConnection(
+            new SqliteConnectionStringBuilder { DataSource = path }.ToString());
+        check.Open();
+        Assert.Equal(1L, Scalar(check,
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'notification';"));
+    }
+
+    [Fact]
     public void Initialize_CorruptFile_QuarantinesAndRecreates()
     {
         var path = Path.Combine(_root, "db", "mbd.db");
@@ -73,6 +100,27 @@ public sealed class M2b2AuditDatabaseTests : IDisposable
         Assert.NotEmpty(Directory.GetFiles(Path.GetDirectoryName(path)!, "*.corrupt-*"));
         Assert.True(database.Insert(Entry("PUSH", "CF100A_Demo", "IMPL")));
         Assert.Equal(1, database.Count());
+    }
+
+    [Fact]
+    public void Initialize_UnavailableWalPathPreservesHealthyDatabase()
+    {
+        var path = Path.Combine(_root, "db", "mbd.db");
+        var original = new AuditDatabase(path);
+        Assert.True(original.Initialize());
+        Assert.True(original.Insert(Entry("FETCH", "C1", "IMPL")));
+        SqliteConnection.ClearAllPools();
+        Directory.CreateDirectory(path + "-wal");
+
+        var blocked = new AuditDatabase(path);
+        Assert.False(blocked.Initialize());
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(path)!, "*.corrupt-*"));
+        Assert.True(File.Exists(path));
+
+        Directory.Delete(path + "-wal");
+        var recovered = new AuditDatabase(path);
+        Assert.True(recovered.Initialize());
+        Assert.Equal(1, recovered.Count());
     }
 
     [Fact]

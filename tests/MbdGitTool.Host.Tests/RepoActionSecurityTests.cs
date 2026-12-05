@@ -11,6 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using MbdGitTool.Core.Contracts;
 using MbdGitTool.Core.Domain;
+using MbdGitTool.Core.Security;
 using MbdGitTool.Host.Bridge;
 using MbdGitTool.Host.Services;
 
@@ -29,6 +30,75 @@ public sealed class RepoActionSecurityTests
     private const string TestToken = "ghp_security_fake_token_0123456789abcdef";
 
     // ---------------------------------------------------------------- P0-1 凭据作用域
+
+    [Fact]
+    public async Task Token_ConfiguredAliasReceivesScopedHeader()
+    {
+        using var server = new LoopbackHttpCapture();
+        using var repo = TemporaryGitRepo.Create();
+        TestGit.Run(repo.RepoPath, "remote", "add", "origin",
+            $"http://127.0.0.1:{server.Port}/RTCRepos/CF100A_Demo_Impl.git");
+        var config = new AppConfig
+        {
+            GiteaBaseUrl = $"http://primary.example:{server.Port}",
+            GiteaAliases = new[] { $"http://127.0.0.1:{server.Port}" },
+            GiteaOrg = "RTCRepos",
+            GiteaToken = TestToken,
+            AllowInsecureHttp = true
+        };
+        var result = await new RepoActionService(config: config).RunAsync(Params("FETCH"), IndexFor(repo.RepoPath), CancellationToken.None);
+        Assert.False(result.Ok);
+        Assert.True(server.WaitForRequest(TimeSpan.FromSeconds(10)));
+        Assert.Contains("Authorization: Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes(TestToken + ":")), server.RequestsText, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task TagFetch_ConfiguredAliasReceivesScopedHeader()
+    {
+        using var server = new LoopbackHttpCapture();
+        using var repo = TemporaryGitRepo.Create();
+        TestGit.Run(repo.RepoPath, "remote", "add", "origin",
+            $"http://127.0.0.1:{server.Port}/RTCRepos/CF100A_Demo_Impl.git");
+        var config = new AppConfig
+        {
+            GiteaBaseUrl = $"http://primary.example:{server.Port}",
+            GiteaAliases = new[] { $"http://127.0.0.1:{server.Port}" },
+            GiteaOrg = "RTCRepos",
+            GiteaToken = TestToken,
+            AllowInsecureHttp = true
+        };
+        var index = IndexFor(repo.RepoPath);
+        Assert.True(index.TryGetRepo("CF100A_Demo", "IMPL", out var repoRef));
+        var service = new BatchOperationService(config, new RepoActionService(config: config),
+            paths: new PathPolicy(Path.GetDirectoryName(repo.RepoPath)!));
+        var args = new StoredJobArguments(null, "v1", null, false, false, false, false, false, false, null);
+        await service.TagAsync(repoRef, "IMPL", args, CancellationToken.None);
+        Assert.True(server.WaitForRequest(TimeSpan.FromSeconds(10)));
+        Assert.Contains("Authorization: Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes(TestToken + ":")), server.RequestsText, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Token_ConfiguredAliasDoesNotBypassHttpOrPushScope()
+    {
+        using var repo = TemporaryGitRepo.Create();
+        TestGit.Run(repo.RepoPath, "remote", "add", "origin", "http://alias.example:3000/RTCRepos/CF100A_Demo_Impl.git");
+        TestGit.Run(repo.RepoPath, "remote", "set-url", "--push", "origin", "http://untrusted.example:3000/RTCRepos/CF100A_Demo_Impl.git");
+        var config = new AppConfig
+        {
+            GiteaBaseUrl = "http://primary.example:3000",
+            GiteaAliases = new[] { "http://alias.example:3000" },
+            GiteaOrg = "RTCRepos",
+            GiteaToken = TestToken
+        };
+        var service = new RepoActionService(config: config);
+        var (failure, environment) = await service.PrepareCredentialEnvironmentAsync(repo.RepoPath, "PUSH", CancellationToken.None);
+        Assert.Equal(BridgeErrorCodes.GiteaInsecureHttp, failure?.Error?.Code);
+        Assert.Null(environment);
+        service = new RepoActionService(config: config with { AllowInsecureHttp = true });
+        (failure, environment) = await service.PrepareCredentialEnvironmentAsync(repo.RepoPath, "PUSH", CancellationToken.None);
+        Assert.Equal(BridgeErrorCodes.CredentialScope, failure?.Error?.Code);
+        Assert.Null(environment);
+    }
 
     [Fact]
     public async Task Token_ScopedUrlHeader_IsSentOnlyToMatchingCanonicalBase()
@@ -298,7 +368,13 @@ public sealed class RepoActionSecurityTests
         var headBefore = GitRemoteFixture.Head(fixture.CloneB);
         var service = new RepoActionService();
 
-        var result = await service.RunAsync(Params("PULL"), IndexFor(fixture.CloneB), CancellationToken.None);
+        var index = IndexFor(fixture.CloneB);
+        Assert.True(index.TryGetRepo("CF100A_Demo", "IMPL", out var repo));
+        var review = await service.ReviewPullAsync("CF100A_Demo", "IMPL", repo, CancellationToken.None);
+        Assert.Equal("FAST_FORWARD", review.State);
+        var plan = new StoredPullPlan(review.LocalPath!, review.Branch!, review.LocalHead!,
+            review.RemoteHead!, "FF", review.OriginHash);
+        var result = await service.RunAsync(Params("PULL"), index, CancellationToken.None, pullPlan: plan);
 
         Assert.False(result.Ok);
         Assert.Equal(BridgeErrorCodes.WorktreeOverwrite, result.Error!.Code);
@@ -420,7 +496,7 @@ public sealed class RepoActionSecurityTests
             "runRepoAction",
             new { componentId = "CF100A_Demo", repoType = "IMPL", action = "PUSH", args = new { confirm = true } });
         Assert.True(second.Ok, second.Error?.Code);
-        Assert.Equal(headAfterFirst, GitRemoteFixture.Head(fixture.BarePath));
+        Assert.Equal(headAfterFirst, GitRemoteFixture.BareHead(fixture.BarePath));
 
         var refreshed = await DispatchAsync(router, "getSnapshot", null);
         Assert.True(refreshed.Ok, refreshed.Error?.Code);
@@ -779,7 +855,7 @@ public sealed class RepoActionSecurityTests
         var snapshot = await DispatchAsync(router, "getSnapshot", null);
         Assert.True(snapshot.Ok, snapshot.Error?.Code);
         var head0 = GitRemoteFixture.Head(fixture.CloneB);
-        var remote0 = GitRemoteFixture.Head(fixture.BarePath);
+        var remote0 = GitRemoteFixture.BareHead(fixture.BarePath);
 
         // 用户点击前外部工具已改变 HEAD（扫描快照仍为 H0）。
         File.WriteAllText(Path.Combine(fixture.CloneB, "external.txt"), "external");
@@ -807,7 +883,7 @@ public sealed class RepoActionSecurityTests
             Assert.Contains("snapshotHead", result.Error.Details!.Keys);
             Assert.Contains("currentHead", result.Error.Details.Keys);
             Assert.Equal(external, GitRemoteFixture.Head(fixture.CloneB));
-            Assert.Equal(remote0, GitRemoteFixture.Head(fixture.BarePath));
+            Assert.Equal(remote0, GitRemoteFixture.BareHead(fixture.BarePath));
         }
     }
 
