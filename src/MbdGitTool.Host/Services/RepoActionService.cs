@@ -102,7 +102,7 @@ public sealed partial class RepoActionService
         AppConfig? config = null,
         OperationJournal? journal = null)
     {
-        _git = git ?? new GitCli();
+        _git = git ?? new GitCli(config?.WorkspaceRoot);
         _journal = journal;
         var token = giteaToken ?? config?.GiteaToken;
         _giteaToken = string.IsNullOrWhiteSpace(token) ? null : token.Trim();

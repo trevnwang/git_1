@@ -315,8 +315,8 @@
 - **需求编号**：FR-SCAN-01
 - **需求名称**：遍历 workspace_root 的直接子目录，识别“git 仓 + origin 匹配 Gitea 同名仓”
 - **优先级**：P0
-- **描述**：本工具应遍历 `workspace_root` 的直接子目录；每个候选仓库根必须有自己的 `.git` 目录或 Git worktree 使用的 `.git` 文件，不得因 `workspace_root` 本身是 Git 仓库而将普通子目录视为仓库。缺少自身 `.git` 的目录须跳过并记录原因；有 `.git` 的候选仓库继续校验仓库根和 origin。
-- **验收标准（AC）**：目录夹具下识别/跳过结果与预期一致；工作区根是 Git 仓库时，没有自身 `.git` 的直接子目录不得纳入本地仓库；有效 `.git` 文件 worktree 可以识别。
+- **描述**：本工具应遍历 `workspace_root` 的直接子目录；每个候选仓库根必须有自己的 `.git` 目录或 Git worktree 使用的 `.git` 文件，不得因 `workspace_root` 本身是 Git 仓库而将普通子目录视为仓库。`workspace_root` 本身为 junction 时仍应正确扫描；Git 返回的 worktree 路径应与 junction 实际目标按物理路径比较。缺少自身 `.git` 的目录须跳过并记录原因；有 `.git` 的候选仓库继续校验仓库根和 origin。
+- **验收标准（AC）**：目录夹具下识别/跳过结果与预期一致；工作区根是 Git 仓库时，没有自身 `.git` 的直接子目录不得纳入本地仓库；有效 `.git` 文件 worktree 可以识别；junction 工作区下仓库可正确识别，且 junction 外的同名仓不被当作工作区仓库。
 - **关联 AC**：AC-SCAN-01、AC-SCAN-02、AC-SCAN-03
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`
@@ -347,8 +347,8 @@
 - **需求编号**：FR-SCAN-03
 - **需求名称**：扫描不得写仓库
 - **优先级**：P0
-- **描述**：本工具应在扫描时保持只读：调用 git 时使用 `--no-optional-locks` 并禁用 auto-gc/auto-maintenance，不写仓库任何文件；当 `.git/index.lock` 存在时把仓库标记 BUSY，不重试也不删除该锁文件。
-- **验收标准（AC）**：外部 git 并发时无锁冲突、无仓库改动（`git status` 前后一致）
+- **描述**：本工具应在扫描时保持只读：调用 git 时使用 `--no-optional-locks` 并禁用 auto-gc/auto-maintenance，不写仓库任何文件；当 `.git/index.lock` 存在时把仓库标记 BUSY，不重试也不删除该锁文件。若明确配置的工作区包含 Git 识别为不同所有者的仓库，可仅对该工作区内当前仓库使用命令级 `safe.directory`；不得修改用户全局 Git 配置，工作区外的仓库仍须遵循 Git 的所有权保护。
+- **验收标准（AC）**：外部 git 并发时无锁冲突、无仓库改动（`git status` 前后一致）；junction 工作区中不同所有者的仓库可扫描，命令级信任不写入全局配置，工作区外不同所有者仓库仍被 Git 拒绝。
 - **关联 AC**：AC-SCAN-05、AC-SCAN-06
 - **状态**：已实现（待 M2b final Gate 签收；证据见 README/AC 台账）
 - **关联域**：见 `reqs/archive/specification-v0.4.1.md` 功能域/附录 D；AC 台账 `docs/m2b-ac-op-gap.md`

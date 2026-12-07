@@ -154,7 +154,7 @@ public sealed class RetentionService
         if (!_config.HasWorkspace) return 0;
         var root = _config.WorkspaceRoot!;
         var cutoff = DateTime.UtcNow.AddDays(-TrashRetentionDays);
-        var git = new GitCli();
+        var git = new GitCli(_config.WorkspaceRoot);
         var removed = 0;
         try
         {
@@ -194,7 +194,7 @@ public sealed class RetentionService
             var batch = new BatchOperationService(
                 _config,
                 new RepoActionService(config: _config),
-                new GitCli(),
+                new GitCli(_config.WorkspaceRoot),
                 paths);
             return batch.CleanupTrash(TrashRetentionDays, protection);
         }

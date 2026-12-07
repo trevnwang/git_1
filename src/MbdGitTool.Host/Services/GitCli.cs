@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -42,6 +43,13 @@ public class GitCli
 
     /// <summary>git 可执行文件名（Git for Windows ≥2.40，D-019）。</summary>
     public string GitExecutable { get; init; } = "git";
+
+    private readonly string? _trustedWorkspaceRoot;
+
+    public GitCli(string? trustedWorkspaceRoot = null)
+    {
+        _trustedWorkspaceRoot = ResolvePhysicalPath(trustedWorkspaceRoot);
+    }
 
     /// <summary>
     /// 执行一次 git 命令。方法永不抛异常：超时/取消/启动失败均返回失败结果（<see cref="GitResult.Success"/> = false）。
@@ -112,6 +120,13 @@ public class GitCli
 
         // 全局参数：--no-optional-locks 必须在子命令之前；-C <path> 同样作为全局参数。
         startInfo.ArgumentList.Add("--no-optional-locks");
+        var trustedRepository = FindTrustedRepository(workingDirectory);
+        if (trustedRepository is not null)
+        {
+            // Git reports the physical worktree through junctions; trust only this repo for this process.
+            startInfo.ArgumentList.Add("-c");
+            startInfo.ArgumentList.Add("safe.directory=" + trustedRepository);
+        }
         startInfo.ArgumentList.Add("-C");
         startInfo.ArgumentList.Add(workingDirectory);
         foreach (var argument in arguments)
@@ -182,6 +197,83 @@ public class GitCli
         }
 
         return new GitResult(exitCode, stdout, stderr);
+    }
+
+    private string? FindTrustedRepository(string workingDirectory)
+    {
+        if (_trustedWorkspaceRoot is null)
+            return null;
+
+        var physicalWorkingDirectory = ResolvePhysicalPath(workingDirectory);
+        if (physicalWorkingDirectory is null || !IsWithin(_trustedWorkspaceRoot, physicalWorkingDirectory))
+            return null;
+
+        var candidate = physicalWorkingDirectory;
+        while (IsWithin(_trustedWorkspaceRoot, candidate))
+        {
+            if (Directory.Exists(Path.Combine(candidate, ".git"))
+                || File.Exists(Path.Combine(candidate, ".git")))
+                return candidate;
+
+            if (candidate.Equals(_trustedWorkspaceRoot, StringComparison.OrdinalIgnoreCase))
+                break;
+
+            var parent = Path.GetDirectoryName(candidate);
+            if (parent is null)
+                break;
+            candidate = parent;
+        }
+
+        return null;
+    }
+
+    internal static string? ResolvePhysicalPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return null;
+
+        try
+        {
+            var fullPath = Path.GetFullPath(path);
+            var suffix = new List<string>();
+            var current = new DirectoryInfo(fullPath);
+            while (current is not null)
+            {
+                if ((current.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    var target = current.ResolveLinkTarget(returnFinalTarget: true);
+                    if (target is null)
+                        return null;
+
+                    var resolved = target.FullName;
+                    for (var index = suffix.Count - 1; index >= 0; index--)
+                        resolved = Path.Combine(resolved, suffix[index]);
+                    return Path.TrimEndingDirectorySeparator(Path.GetFullPath(resolved));
+                }
+
+                if (current.Parent is null)
+                    return Path.TrimEndingDirectorySeparator(fullPath);
+
+                suffix.Add(current.Name);
+                current = current.Parent;
+            }
+
+            return Path.TrimEndingDirectorySeparator(fullPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+            or ArgumentException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsWithin(string root, string path)
+    {
+        if (root.Equals(path, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        var prefix = Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar;
+        return path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
     }
 
     private static async Task DrainAsync(Task<string> stdoutTask, Task<string> stderrTask)

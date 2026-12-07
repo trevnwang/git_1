@@ -68,7 +68,7 @@ public sealed class SnapshotService : IDisposable
     internal SnapshotService(AppConfig config, LocalScanner? scanner, HttpClient? remoteHttp)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
-        _scanner = scanner ?? new LocalScanner();
+        _scanner = scanner ?? new LocalScanner(new GitCli(config.WorkspaceRoot));
         _gitIgnoreDependencies = new LocalGitIgnoreDependencies(_scanner.Git);
 
         if (config.GiteaEnabled)

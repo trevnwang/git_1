@@ -115,6 +115,121 @@ public sealed class CredentialManagerMigrationTests
     }
 
     [Fact]
+    public void Load_UsesCurrentCredentialWhenLegacyCleanupIsUncertain()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "mbd-credential-cleanup-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var configPath = Path.Combine(root, "config.json");
+        var store = new InMemoryCredentialStore();
+        try
+        {
+            Assert.True(AppConfig.Save(
+                new AppConfig { WorkspaceRoot = root, GiteaBaseUrl = "https://gitea.example.test", GiteaOrg = "RTCRepos" },
+                "current-fixture-token",
+                configPath: configPath,
+                credentialStore: store));
+
+            var file = JsonNode.Parse(File.ReadAllText(configPath))!;
+            file["gitea"]!["legacyCredentialCleanup"] = "unverified-legacy-identity";
+            File.WriteAllText(configPath, file.ToJsonString());
+            File.WriteAllBytes(TokenStore.LegacyPathForConfig(configPath), new byte[] { 1, 2, 3 });
+
+            var loaded = AppConfig.Load(configPath, _ => null, () => null, store);
+
+            Assert.Equal("current-fixture-token", loaded.GiteaToken);
+            Assert.Contains("未清理", loaded.LoadError, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Load_UsesMigratedCredentialWhenLegacyCleanupCannotFinish()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "mbd-credential-migration-cleanup-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var configPath = Path.Combine(root, "config.json");
+        var protectedToken = TokenStore.Protect("migrated-fixture-token");
+        Assert.NotNull(protectedToken);
+        File.WriteAllText(configPath, JsonSerializer.Serialize(new
+        {
+            workspaceRoot = root,
+            gitea = new
+            {
+                baseUrl = "https://gitea.example.test",
+                org = "RTCRepos",
+                protectedToken
+            }
+        }));
+        var legacyPath = TokenStore.LegacyPathForConfig(configPath);
+        File.WriteAllBytes(legacyPath, new byte[] { 1, 2, 3 });
+        var store = new InMemoryCredentialStore();
+
+        try
+        {
+            using var legacyFileLock = new FileStream(
+                legacyPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var loaded = AppConfig.Load(configPath, _ => null, () => null, store);
+
+            Assert.Equal("migrated-fixture-token", loaded.GiteaToken);
+            Assert.Contains("未清理", loaded.LoadError, StringComparison.Ordinal);
+            using var json = JsonDocument.Parse(File.ReadAllText(configPath));
+            var gitea = json.RootElement.GetProperty("gitea");
+            Assert.False(gitea.TryGetProperty("protectedToken", out _));
+            var target = gitea.GetProperty("credentialTarget").GetString()!;
+            Assert.Equal("migrated-fixture-token", store.Entries[target]);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Load_DoesNotUseMigratedCredentialForEnvironmentOverrideWhenCleanupFails()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "mbd-credential-migration-scope-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var configPath = Path.Combine(root, "config.json");
+        var protectedToken = TokenStore.Protect("scoped-migration-fixture-token");
+        Assert.NotNull(protectedToken);
+        File.WriteAllText(configPath, JsonSerializer.Serialize(new
+        {
+            workspaceRoot = root,
+            gitea = new
+            {
+                baseUrl = "https://gitea.example.test",
+                org = "RTCRepos",
+                protectedToken
+            }
+        }));
+        var legacyPath = TokenStore.LegacyPathForConfig(configPath);
+        File.WriteAllBytes(legacyPath, new byte[] { 1, 2, 3 });
+        var store = new InMemoryCredentialStore();
+
+        try
+        {
+            using var legacyFileLock = new FileStream(
+                legacyPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var loaded = AppConfig.Load(
+                configPath,
+                name => name == "MBD_GITEA_URL" ? "https://other.example.test" : null,
+                () => null,
+                store);
+
+            Assert.Null(loaded.GiteaToken);
+            Assert.True(loaded.CredentialScopeMismatch);
+            Assert.Contains("防止凭据跨服务发送", loaded.LoadError, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public void Load_InvalidPersistedEndpointFailsClosedInsteadOfThrowing()
     {
         var root = Path.Combine(Path.GetTempPath(), "mbd-credential-invalid-endpoint-" + Guid.NewGuid().ToString("N"));

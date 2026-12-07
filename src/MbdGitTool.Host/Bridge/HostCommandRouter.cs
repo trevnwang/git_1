@@ -170,15 +170,16 @@ public sealed class HostCommandRouter : IDisposable
             tokenReader: null,
             credentialStore: WindowsCredentialStore.Instance);
         _restart = restart;
-        _treeGit = treeGit;
+        var workspaceGit = new GitCli(_snapshots.Config.WorkspaceRoot);
+        _treeGit = treeGit ?? workspaceGit;
         _treeLauncher = launcher;
-        _commits = new CommitsService();
+        _commits = new CommitsService(workspaceGit);
 
         // 单仓操作（M2）：网络类动作凭据由 token 注入（仅环境变量，不进入参数/日志/响应）；
         // P0-1 起 RepoActionService 还会在注入前校验 origin fetch/pushurl 与 Gitea base 的作用域。
         // M2b-2b：写前 journal（FR-SAFE-04）由同一实例注入，单仓五键 git 写前写 STARTED/DONE/FAILED。
         _journal = new OperationJournal(_snapshots.Config);
-        _actions = new RepoActionService(config: _snapshots.Config, journal: _journal);
+        _actions = new RepoActionService(git: workspaceGit, config: _snapshots.Config, journal: _journal);
 
         // G-P0-2 / AC-OP-33：审计-lite（每次 runRepoAction 成功/失败写 1 行 JSONL；不含 token/output）。
         // M2b-2：同一 OperationAuditService 双写 SQLite operation_log（初始化失败自动降级 JSONL-only）。
@@ -193,7 +194,7 @@ public sealed class HostCommandRouter : IDisposable
         if (_snapshots.Current is { } currentSnapshot) OnSnapshotPublished(currentSnapshot);
 
         // M2b-2：备份 ref 列表/恢复（refs/backup/sync/*；恢复前写 refs/backup/restore/* 安全备份）。
-        _backup = new BackupRefService(_snapshots.Config, journal: _journal);
+        _backup = new BackupRefService(_snapshots.Config, git: workspaceGit, journal: _journal);
 
         // M2b-2：本地保留清理（.trash 30 天 / 备份 ref backup.retentionDays / 审计 auditRetentionDays）。
         _retention = new RetentionService(_snapshots.Config, _audit, _backup, journal: _journal);
@@ -202,13 +203,14 @@ public sealed class HostCommandRouter : IDisposable
         _backupReviews = new BackupReviewService(_snapshots.Config, _journal);
         _deletePending = new DeletePendingService(_snapshots.Config);
 
-        _remoteRefs = new RemoteRefsService();
+        _remoteRefs = new RemoteRefsService(workspaceGit);
 
         // M2b 作业内核：后台单 worker 串行 job；事件经 EventSink（WebViewBridge 设置）推送 JOB_UPDATED。
         // 作业结束后失效派生缓存与“已交付快照”CAS 基线，避免批量写后紧接着的单仓写被误拒。
         _jobs = new JobEngine(
             _snapshots.Config,
             _snapshots,
+            git: workspaceGit,
             actions: _actions,
             audit: _audit,
             onJobFinished: () =>
@@ -233,6 +235,7 @@ public sealed class HostCommandRouter : IDisposable
                 var reconciler = new JournalReconciler(
                     _journal,
                     _audit,
+                    git: workspaceGit,
                     indexProvider: () => _snapshots.Index,
                     observer: result =>
                     {

@@ -756,7 +756,8 @@ public sealed class LocalScanner
         }
 
         static string Normalize(string value) =>
-            Path.TrimEndingDirectorySeparator(Path.GetFullPath(value));
+            GitCli.ResolvePhysicalPath(value)
+            ?? Path.TrimEndingDirectorySeparator(Path.GetFullPath(value));
 
         return Normalize(left).Equals(Normalize(right), StringComparison.OrdinalIgnoreCase);
     }
@@ -851,16 +852,21 @@ public sealed class LocalScanner
             if (!string.IsNullOrEmpty(remote.UserInfo) || !string.IsNullOrEmpty(remote.Query)
                 || !string.IsNullOrEmpty(remote.Fragment))
                 return false;
+            var normalizedPath = NormalizeHttpPath(path);
             return bases.Any(b => b.Scheme.Equals(remote.Scheme, StringComparison.OrdinalIgnoreCase)
                 && b.Host.Equals(remote.Host, StringComparison.OrdinalIgnoreCase)
                 && b.Port == remote.Port
-                && path.Equals(b.AbsolutePath.TrimEnd('/') + "/" + org + "/" + directoryName,
+                && normalizedPath.Equals(
+                    NormalizeHttpPath(b.AbsolutePath.TrimEnd('/') + "/" + org + "/" + directoryName),
                     StringComparison.OrdinalIgnoreCase));
         }
 
         return host is not null && bases.Any(b => host.Equals(b.Host, StringComparison.OrdinalIgnoreCase))
             && segments.Length == 2 && segments[0].Equals(org, StringComparison.OrdinalIgnoreCase);
     }
+
+    private static string NormalizeHttpPath(string path) =>
+        "/" + string.Join("/", path.Split('/', StringSplitOptions.RemoveEmptyEntries));
 
     internal static Uri? BuildGiteaBaseUri(AppConfig config)
     {

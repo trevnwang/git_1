@@ -116,7 +116,7 @@ public sealed class JobEngine : IDisposable
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _snapshots = snapshots ?? throw new ArgumentNullException(nameof(snapshots));
-        _git = git ?? new GitCli();
+        _git = git ?? new GitCli(config.WorkspaceRoot);
         _journal = journal
             ?? (string.IsNullOrWhiteSpace(config.JournalRoot) ? null : new OperationJournal(config));
         _actions = actions ?? new RepoActionService(config: config, journal: _journal);

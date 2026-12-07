@@ -49,7 +49,7 @@ public sealed class BackupRefService
 
     public BackupRefService(AppConfig? config = null, GitCli? git = null, OperationJournal? journal = null)
     {
-        _git = git ?? new GitCli();
+        _git = git ?? new GitCli(config?.WorkspaceRoot);
         _config = config ?? new AppConfig();
         _workspaceRoot = config?.WorkspaceRoot;
         _journal = journal;

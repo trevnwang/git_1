@@ -81,6 +81,7 @@ public sealed class GiteaAliasesTests
     [Theory]
     [InlineData("http://alias.example:3000/team/AR050A_NvMProxy_Impl.git", true)]
     [InlineData("http://primary.example:3000/team/AR050A_NvMProxy_Impl.git", true)]
+    [InlineData("http://alias.example:3000//team/AR050A_NvMProxy_Impl.git", true)]
     [InlineData("http://alias.example:3001/team/AR050A_NvMProxy_Impl.git", false)]
     [InlineData("http://unknown.example:3000/team/AR050A_NvMProxy_Impl.git", false)]
     [InlineData("https://alias.example:3000/team/AR050A_NvMProxy_Impl.git", false)]

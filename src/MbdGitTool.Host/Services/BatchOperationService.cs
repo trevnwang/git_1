@@ -72,7 +72,7 @@ public sealed partial class BatchOperationService
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _actions = actions ?? throw new ArgumentNullException(nameof(actions));
-        _git = git ?? new GitCli();
+        _git = git ?? new GitCli(config.WorkspaceRoot);
         _paths = paths;
         _baseline = baseline;
     }

@@ -95,7 +95,10 @@ public sealed partial record AppConfig
                 return loaded with { GiteaToken = null, LoadError = "Windows Credential Manager 中未找到配置引用的 Gitea 凭据，请重新设置。" };
             if (gitea.LegacyCredentialCleanup is { Length: > 0 } cleanupMarker
                 && CleanupLegacyCredentialIfCurrent(path, originalJson, cleanupMarker) is { } storedCleanupError)
-                return loaded with { GiteaToken = null, LoadError = storedCleanupError };
+            {
+                HostLog.Warn(storedCleanupError);
+                return loaded with { GiteaToken = storedToken.Trim(), LoadError = storedCleanupError };
+            }
             return loaded with { GiteaToken = storedToken.Trim() };
         }
 
@@ -156,10 +159,6 @@ public sealed partial record AppConfig
             return loaded with { GiteaToken = null, LoadError = "旧版凭据引用无法安全写入配置；原凭据保留，请重新加载后重试。" };
         }
 
-        if (legacyFingerprint is not null
-            && CleanupLegacyCredentialIfCurrent(path, migratedJson, legacyFingerprint) is { } cleanupError)
-            return loaded with { GiteaToken = null, LoadError = cleanupError };
-
         if (!GiteaCredentialReference.Matches(targetReference, loaded.GiteaBaseUrl, loaded.GiteaOrg))
             return loaded with
             {
@@ -167,6 +166,14 @@ public sealed partial record AppConfig
                 CredentialScopeMismatch = true,
                 LoadError = "当前 Gitea 环境覆盖与已迁移凭据范围不同；为防止凭据跨服务发送，未启用该 Token。"
             };
+
+        if (legacyFingerprint is not null
+            && CleanupLegacyCredentialIfCurrent(path, migratedJson, legacyFingerprint) is { } cleanupError)
+        {
+            HostLog.Warn(cleanupError);
+            return loaded with { GiteaToken = legacyToken, LoadError = cleanupError };
+        }
+
         return loaded with { GiteaToken = legacyToken, LoadError = loaded.LoadError };
     }
 
