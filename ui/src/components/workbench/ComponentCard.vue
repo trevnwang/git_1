@@ -17,7 +17,7 @@ const props = withDefaults(
 )
 
 const emit = defineEmits<{
-  select: []
+  select: [event: MouseEvent]
   detail: []
   check: []
   quick: [command: 'SYNC' | 'CREATE']
@@ -39,13 +39,13 @@ const title = computed(() =>
     .join('\n'),
 )
 
-function onClick(): void {
-  emit('select')
+function onClick(event: MouseEvent): void {
+  emit('select', event)
 }
 
 /** 双击卡片 = 打开组件详情抽屉（FR-CARD-02），不替换工作台。 */
-function onDblClick(): void {
-  emit('select')
+function onDblClick(event: MouseEvent): void {
+  emit('select', event)
   emit('detail')
 }
 
@@ -70,7 +70,8 @@ function onContextMenu(event: MouseEvent): void {
     class="component-card"
     :class="[`tone-${component.tone}`, { selected, checked, 'select-mode': selectMode }]"
     role="option"
-    :aria-selected="selected"
+    :aria-selected="selectMode ? checked : selected"
+    :data-focused="selected"
     :tabindex="-1"
     :data-component-id="component.id"
     data-testid="component-card"

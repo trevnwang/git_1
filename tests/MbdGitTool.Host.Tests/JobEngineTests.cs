@@ -1627,7 +1627,8 @@ public sealed class JobEngineTests
         Assert.True(first.Ok, Describe(first));
         var firstAccepted = Assert.IsType<RunBatchResultDto>(Assert.IsType<CommandResult>(first).Data);
         var firstJob = await WaitJobAsync(router, firstAccepted.JobId);
-        Assert.Equal("SUCCESS", firstJob.State);
+        Assert.True(firstJob.State == "SUCCESS",
+            $"job={firstJob.State}: {string.Join(" | ", firstJob.Items.Select(item => $"{item.ComponentId}/{item.RepoType}={item.State}:{item.ErrorCode}:{item.Message}"))}");
         Assert.Equal(4, firstJob.Items.Count);
         Assert.All(firstJob.Items, item => Assert.Equal("OK", item.State));
 

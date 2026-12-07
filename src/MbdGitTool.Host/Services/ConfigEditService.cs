@@ -19,6 +19,7 @@ public sealed class ConfigEditService
     private readonly Func<string, string?>? _tokenProtector;
     private readonly Func<string?> _tokenReader;
     private readonly Func<string, string?> _environment;
+    private readonly ICredentialStore? _credentialStore;
     private readonly object _saveSync = new();
 
     public ConfigEditService(
@@ -27,12 +28,24 @@ public sealed class ConfigEditService
         Func<string, string?>? tokenProtector = null,
         Func<string, string?>? environment = null,
         Func<string?>? tokenReader = null)
+        : this(active, configPath, tokenProtector, environment, tokenReader, credentialStore: null)
+    {
+    }
+
+    public ConfigEditService(
+        AppConfig active,
+        string? configPath,
+        Func<string, string?>? tokenProtector,
+        Func<string, string?>? environment,
+        Func<string?>? tokenReader,
+        ICredentialStore? credentialStore)
     {
         _active = active ?? throw new ArgumentNullException(nameof(active));
         _configPath = configPath ?? AppConfig.DefaultConfigPath;
         _tokenProtector = tokenProtector;
         _environment = environment ?? Environment.GetEnvironmentVariable;
         _tokenReader = tokenReader ?? (() => TokenStore.LoadForConfig(_configPath));
+        _credentialStore = credentialStore;
     }
 
     public CommandResult Save(SaveConfigParams input)
@@ -62,7 +75,9 @@ public sealed class ConfigEditService
             return CommandResult.Failure(BridgeErrorCodes.PathInvalid, "工作区不能是用户目录根");
 
         var configFileExists = File.Exists(_configPath);
-        var persisted = AppConfig.Load(_configPath, _environment, _tokenReader);
+        var persisted = _credentialStore is null
+            ? AppConfig.Load(_configPath, _environment, _tokenReader)
+            : AppConfig.Load(_configPath, _environment, _tokenReader, _credentialStore);
         var previousBaseUrl = configFileExists ? persisted.GiteaBaseUrl : _active.GiteaBaseUrl;
         var previousOrg = configFileExists ? persisted.GiteaOrg : _active.GiteaOrg;
         var previousInsecure = configFileExists ? persisted.AllowInsecureHttp : _active.AllowInsecureHttp;
@@ -93,6 +108,10 @@ public sealed class ConfigEditService
         var tokenOverride = environmentToken is not null;
         var insecureOverride = IsBooleanOverride(_environment("MBD_GITEA_ALLOW_INSECURE_HTTP"));
         var providedToken = Normalize(input.Token);
+        if (_credentialStore is not null && persisted.CredentialScopeMismatch
+            && providedToken is null && !input.ClearToken && !tokenOverride)
+            return CommandResult.Failure(BridgeErrorCodes.CredentialScope,
+                "当前凭据与 Gitea 地址/组织不匹配；请重新输入目标服务的 Token，或清除凭据后再保存。");
         var overridden = !SameWorkspace(fullWorkspace, _active.WorkspaceRoot) && workspaceOverride ? "MBD_WORKSPACE_ROOT"
             : input.GiteaBaseUrlSpecified && !SameBaseUrl(baseUrl, Normalize(_active.GiteaBaseUrl)?.TrimEnd('/')) && urlOverride ? "MBD_GITEA_URL"
             : input.GiteaOrgSpecified && !string.Equals(org, Normalize(_active.GiteaOrg), StringComparison.Ordinal) && orgOverride ? "MBD_GITEA_ORG"
@@ -110,6 +129,12 @@ public sealed class ConfigEditService
         var nextToken = tokenOverride ? environmentToken
             : input.ClearToken ? null
             : providedToken ?? Normalize(configFileExists ? persisted.GiteaToken : _active.GiteaToken);
+        var connectionScopeChanged = !SameBaseUrl(baseUrl, previousBaseUrl)
+            || !string.Equals(org, previousOrg, StringComparison.Ordinal);
+        if (_credentialStore is not null && connectionScopeChanged && (baseUrl is not null || org is not null)
+            && nextToken is not null && providedToken is null && !input.ClearToken && !tokenOverride)
+            return CommandResult.Failure(BridgeErrorCodes.CredentialScope,
+                "Gitea 地址或组织已变更；请重新输入该目标服务的 Token，或清除凭据后再保存。");
         uri = null;
         if (effectiveBaseUrl is not null && !Uri.TryCreate(effectiveBaseUrl, UriKind.Absolute, out uri))
             return CommandResult.Failure(BridgeErrorCodes.GiteaConfigInvalid, "生效的 Gitea 地址无效，请检查环境变量");
@@ -138,7 +163,7 @@ public sealed class ConfigEditService
             : input.Token;
         if (!AppConfig.Save(updated, tokenToSave, tokenOverride ? false : input.ClearToken,
                 _configPath, _tokenProtector, preserveExistingSettings: true, preservedOverrides: preserved,
-                tokenReader: _tokenReader))
+                tokenReader: _tokenReader, credentialStore: _credentialStore))
             return CommandResult.Failure(BridgeErrorCodes.Internal, "配置保存失败，配置或凭据可能已部分保存；当前进程仍使用旧配置，请检查后重试");
 
         var restartRequired = workspaceChanged || urlChanged || orgChanged || tokenChanged || insecureChanged;

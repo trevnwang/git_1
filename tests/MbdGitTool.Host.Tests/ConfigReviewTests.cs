@@ -29,10 +29,10 @@ public sealed class ConfigReviewTests
         Assert.Equal("http://example.invalid", gitea.GetProperty("baseUrl").GetString());
         Assert.Equal("team", gitea.GetProperty("org").GetString());
         Assert.True(gitea.GetProperty("allowInsecureHttp").GetBoolean());
-        Assert.Equal(fixture.ProtectedToken, gitea.GetProperty("protectedToken").GetString());
+        Assert.Equal(fixture.CredentialTarget, gitea.GetProperty("credentialTarget").GetString());
         Assert.Equal("http://alias.invalid", gitea.GetProperty("aliases")[0].GetString());
         Assert.Equal("keep", gitea.GetProperty("customOption").GetString());
-        var reloaded = AppConfig.Load(fixture.ConfigPath, _ => null, () => null);
+        var reloaded = fixture.Load();
         Assert.Equal(fixture.NewWorkspace, reloaded.WorkspaceRoot);
         Assert.Equal(ConfigFixture.Token, reloaded.GiteaToken);
     }
@@ -41,8 +41,8 @@ public sealed class ConfigReviewTests
     public void WorkspaceOnlySave_PreservesValuesHiddenByEnvironmentOverrides()
     {
         using var fixture = new ConfigFixture();
-        File.WriteAllText(fixture.ConfigPath,
-            File.ReadAllText(fixture.ConfigPath).Replace("http://", "https://", StringComparison.Ordinal));
+        fixture.ChangeConnection("https://example.invalid", "team",
+            new[] { "https://alias.invalid" });
         string? EnvironmentValue(string name) => name switch
         {
             "MBD_GITEA_URL" => "https://override.invalid",
@@ -50,8 +50,9 @@ public sealed class ConfigReviewTests
             "MBD_GITEA_ALLOW_INSECURE_HTTP" => "false",
             _ => null
         };
-        var active = AppConfig.Load(fixture.ConfigPath, EnvironmentValue, () => null);
-        var editor = new ConfigEditService(active, fixture.ConfigPath, environment: EnvironmentValue, tokenReader: () => null);
+        var active = fixture.Load(EnvironmentValue);
+        var editor = new ConfigEditService(active, fixture.ConfigPath, tokenProtector: null, environment: EnvironmentValue,
+            tokenReader: () => null, credentialStore: fixture.CredentialStore);
 
         var result = editor.Save(new SaveConfigParams(WorkspaceRoot: fixture.NewWorkspace));
 
@@ -61,7 +62,7 @@ public sealed class ConfigReviewTests
         Assert.Equal("https://example.invalid", gitea.GetProperty("baseUrl").GetString());
         Assert.Equal("team", gitea.GetProperty("org").GetString());
         Assert.True(gitea.GetProperty("allowInsecureHttp").GetBoolean());
-        Assert.Equal(fixture.ProtectedToken, gitea.GetProperty("protectedToken").GetString());
+        Assert.Equal(fixture.CredentialTarget, gitea.GetProperty("credentialTarget").GetString());
     }
 
     [Fact]
@@ -75,7 +76,7 @@ public sealed class ConfigReviewTests
         var result = fixture.Editor.Save(input);
 
         Assert.True(result.Ok, result.Error?.Message);
-        var reloaded = AppConfig.Load(fixture.ConfigPath, _ => null, () => null);
+        var reloaded = fixture.Load();
         Assert.Equal("http://example.invalid", reloaded.GiteaBaseUrl);
         Assert.Equal("team", reloaded.GiteaOrg);
         Assert.True(reloaded.AllowInsecureHttp);
@@ -93,7 +94,7 @@ public sealed class ConfigReviewTests
         var result = fixture.Editor.Save(input);
 
         Assert.True(result.Ok, result.Error?.Message);
-        var reloaded = AppConfig.Load(fixture.ConfigPath, _ => null, () => null);
+        var reloaded = fixture.Load();
         Assert.Null(reloaded.GiteaBaseUrl);
         Assert.Null(reloaded.GiteaOrg);
     }
@@ -113,10 +114,10 @@ public sealed class ConfigReviewTests
         var result = fixture.Editor.Save(input);
 
         Assert.True(result.Ok, result.Error?.Message);
-        var reloaded = AppConfig.Load(fixture.ConfigPath, _ => null, () => null);
+        var reloaded = fixture.Load();
         Assert.Null(reloaded.GiteaBaseUrl);
         Assert.Null(reloaded.GiteaOrg);
-        Assert.Equal(ConfigFixture.Token, reloaded.GiteaToken);
+        Assert.Null(reloaded.GiteaToken);
     }
 
     [Fact]
@@ -130,7 +131,7 @@ public sealed class ConfigReviewTests
         var result = fixture.Editor.Save(input);
 
         Assert.True(result.Ok, result.Error?.Message);
-        var reloaded = AppConfig.Load(fixture.ConfigPath, _ => null, () => null);
+        var reloaded = fixture.Load();
         Assert.Equal("http://example.invalid", reloaded.GiteaBaseUrl);
         Assert.Equal("team", reloaded.GiteaOrg);
         Assert.False(reloaded.AllowInsecureHttp);
@@ -138,18 +139,17 @@ public sealed class ConfigReviewTests
     }
 
     [Fact]
-    public void OrganizationOnlyChange_PreservesTheExistingAddress()
+    public void OrganizationChange_RequiresCredentialForTheNewScope()
     {
         using var fixture = new ConfigFixture();
+        var original = File.ReadAllText(fixture.ConfigPath);
         var result = fixture.Editor.Save(new SaveConfigParams(
             WorkspaceRoot: fixture.Workspace, GiteaOrg: "new-team"));
 
-        Assert.True(result.Ok, result.Error?.Message);
-        var reloaded = AppConfig.Load(fixture.ConfigPath, _ => null, () => null);
-        Assert.Equal("http://example.invalid", reloaded.GiteaBaseUrl);
-        Assert.Equal("new-team", reloaded.GiteaOrg);
-        Assert.True(reloaded.AllowInsecureHttp);
-        Assert.Equal(ConfigFixture.Token, reloaded.GiteaToken);
+        Assert.False(result.Ok);
+        Assert.Equal(BridgeErrorCodes.CredentialScope, result.Error!.Code);
+        Assert.Contains("重新输入", result.Error.Message, StringComparison.Ordinal);
+        Assert.Equal(original, File.ReadAllText(fixture.ConfigPath));
     }
 
     [Fact]
@@ -179,33 +179,32 @@ public sealed class ConfigReviewTests
     }
 
     [Fact]
-    public void WorkspaceOnlySave_PreservesNewerPersistedSettings()
+    public void WorkspaceOnlySave_RejectsPersistedSettingsWithMismatchedCredentialScope()
     {
         using var fixture = new ConfigFixture();
         File.WriteAllText(fixture.ConfigPath, File.ReadAllText(fixture.ConfigPath)
             .Replace("example.invalid", "newer.invalid", StringComparison.Ordinal)
             .Replace("\"team\"", "\"newer-team\"", StringComparison.Ordinal));
+        var modified = File.ReadAllText(fixture.ConfigPath);
 
         var result = fixture.Editor.Save(new SaveConfigParams(WorkspaceRoot: fixture.NewWorkspace));
 
-        Assert.True(result.Ok, result.Error?.Message);
-        var reloaded = AppConfig.Load(fixture.ConfigPath, _ => null, () => null);
-        Assert.Equal("http://newer.invalid", reloaded.GiteaBaseUrl);
-        Assert.Equal("newer-team", reloaded.GiteaOrg);
-        Assert.Equal(ConfigFixture.Token, reloaded.GiteaToken);
+        Assert.False(result.Ok);
+        Assert.Equal(BridgeErrorCodes.CredentialScope, result.Error!.Code);
+        Assert.Equal(modified, File.ReadAllText(fixture.ConfigPath));
     }
 
     [Fact]
     public void WorkspaceOnlySave_ValidatesNewerPersistedAliases()
     {
         using var fixture = new ConfigFixture();
-        File.WriteAllText(fixture.ConfigPath,
-            File.ReadAllText(fixture.ConfigPath).Replace("http://", "https://", StringComparison.Ordinal));
+        fixture.ChangeConnection("https://example.invalid", "team",
+            new[] { "https://alias.invalid" });
 
         var result = fixture.Editor.Save(new SaveConfigParams(WorkspaceRoot: fixture.NewWorkspace));
 
         Assert.True(result.Ok, result.Error?.Message);
-        var reloaded = AppConfig.Load(fixture.ConfigPath, _ => null, () => null);
+        var reloaded = fixture.Load();
         Assert.Equal("https://example.invalid", reloaded.GiteaBaseUrl);
         Assert.Equal(new[] { "https://alias.invalid" }, reloaded.GiteaAliases);
         Assert.Equal(ConfigFixture.Token, reloaded.GiteaToken);
@@ -222,7 +221,7 @@ public sealed class ConfigReviewTests
         var result = fixture.Editor.Save(new SaveConfigParams(WorkspaceRoot: fixture.NewWorkspace));
 
         Assert.True(result.Ok, result.Error?.Message);
-        Assert.Empty(AppConfig.Load(fixture.ConfigPath, _ => null, () => null).GiteaAliases);
+        Assert.Empty(fixture.Load().GiteaAliases);
     }
 
     [Fact]
@@ -249,7 +248,7 @@ public sealed class ConfigReviewTests
         var result = fixture.Editor.Save(new SaveConfigParams(WorkspaceRoot: fixture.NewWorkspace));
 
         Assert.True(result.Ok, result.Error?.Message);
-        var reloaded = AppConfig.Load(fixture.ConfigPath, _ => null, () => null);
+        var reloaded = fixture.Load();
         Assert.Equal("http://example.invalid", reloaded.GiteaBaseUrl);
         Assert.Equal("team", reloaded.GiteaOrg);
         Assert.True(reloaded.AllowInsecureHttp);
@@ -307,15 +306,42 @@ public sealed class ConfigReviewTests
                     customOption = "keep"
                 }
             }));
-            var active = AppConfig.Load(ConfigPath, _ => null, () => null);
-            Editor = new ConfigEditService(active, ConfigPath, environment: _ => null, tokenReader: () => null);
+            CredentialStore = new InMemoryCredentialStore();
+            var active = AppConfig.Load(ConfigPath, _ => null, () => null, CredentialStore);
+            Editor = new ConfigEditService(active, ConfigPath, tokenProtector: null, environment: _ => null, tokenReader: () => null,
+                credentialStore: CredentialStore);
         }
 
         public string Workspace { get; }
         public string NewWorkspace { get; }
         public string ConfigPath { get; }
         public string ProtectedToken { get; }
+        public InMemoryCredentialStore CredentialStore { get; }
         public ConfigEditService Editor { get; }
+
+        public string CredentialTarget
+        {
+            get
+            {
+                using var json = JsonDocument.Parse(File.ReadAllText(ConfigPath));
+                return json.RootElement.GetProperty("gitea").GetProperty("credentialTarget").GetString()!;
+            }
+        }
+
+        public AppConfig Load(Func<string, string?>? environment = null) =>
+            AppConfig.Load(ConfigPath, environment ?? (_ => null), () => null, CredentialStore);
+
+        public void ChangeConnection(string baseUrl, string org, string[] aliases)
+        {
+            Assert.True(AppConfig.Save(new AppConfig
+            {
+                WorkspaceRoot = Workspace,
+                GiteaBaseUrl = baseUrl,
+                GiteaOrg = org,
+                GiteaAliases = aliases,
+                AllowInsecureHttp = true
+            }, Token, configPath: ConfigPath, credentialStore: CredentialStore));
+        }
 
         public void Dispose() => Directory.Delete(_directory, recursive: true);
     }

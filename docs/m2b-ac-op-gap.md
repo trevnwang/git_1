@@ -1,6 +1,6 @@
-# M2b AC-OP 全量证据矩阵（截至 m2b-2b / 2026-11-14）
+# M2b AC-OP 全量证据矩阵（基线 m2b-2b / 2026-11-14；按 D-030/031/032 修订于 2026-12-07）
 
-> 用途：M2b final 的逐条验收台账。状态：**COVERED**=有自动化/真实证据；**PARTIAL**=有实现/部分用例但缺 AC 指定断言；**GAP**=未实现或无从验证。
+> 用途：M2b final 的逐条验收台账。状态：**COVERED**=有自动化/真实证据；**PARTIAL**=有实现/部分用例但缺 AC 指定断言；**GAP**=未实现或无从验证。目标目录冲突规则按 D-032 优先于归档规格中的旧“自动转 Repair”文字；在冲突 Repair UI 完成前不计为全验收。
 > 当前结论：**M2b 未完成**；`m2b-2b` 只是阶段 tag。测试基线 423/423（v1.0）；真机 reconcile NOT_APPLIED 已验证；故障注入报告见 `docs/m2b-fault-injection-report.md`（未通过）。证据来源：`tests/MbdGitTool.Host.Tests`、`ui/scripts/cdp-*.mjs`、`docs/m2b*.md`。
 
 | AC | 主题 | 状态 | 现有证据 | 缺口/下一步 |
@@ -9,7 +9,7 @@
 | AC-OP-02 | Clone 预检（磁盘/长路径/凭据/远程存在） | COVERED | 长路径/磁盘/凭据/`ls-remote` 零写；`Clone_NetInjection_ClassifiesError` 401/404/timeout；`Clone_DiskSpaceLowInjection` | — |
 | AC-OP-03 | Clone 部分失败 2/4 + 仅重试失败 + 清除确认 | PARTIAL | `RunBatch_Clone_PartialFailure_JobPartialAndRetryOnlyFailed`：2 OK/2 FAILED、PARTIAL、retry 仅 2 项 | “清除失败态”显式确认/审计 |
 | AC-OP-04 | Clone 401/403/404 不重试、网络退避≤2 | COVERED | 401/403→E_AUTH_FAILED、404→E_REMOTE_NOT_FOUND、timeout→E_NETWORK；`Clone_NetInjection...` | 退避时长未断言（实现无重试，满足“不重试”） |
-| AC-OP-05 | 目标目录已存在 repair 不覆盖 | COVERED | Clone 存在→SKIPPED；REPAIR/RECLONE 测试+UI 入口；失败回滚保留备份 | 部分失败专项（后续） |
+| AC-OP-05 | CLONE 目标身份核对及冲突零写 | PARTIAL | `M2b2bClonePreflightTests`: 无 `.git` 目录/普通文件/origin 不匹配→`E_TARGET_CONFLICT`；dry-run 同样阻断；远端只读预检后复查；匹配 origin 的既有仓只读 `SKIPPED`；原内容保留 | 历史 AC 要求自动转 Repair；D-032 已改为 fail-closed。无 `.git` 目录显式 Repair 入口/完整 WPF 预览和四仓部分失败证据仍未验收；最终复查与外部 Git 创建仍有 TOCTOU 窗口 |
 | AC-OP-06 | 批量 Pull `--ff-only` 无 merge commit | COVERED | `RunBatch_Pull_FastForward_NoMergeCommit` + 批量任务中心 | — |
 | AC-OP-07 | Pull 非快进拒绝+手动提示 | COVERED | `Pull_NonFastForward_ReturnsNonFfAndDoesNotMerge` | 批量口径复验 |
 | AC-OP-08 | 批量 Fetch 成功/失败逐仓 | COVERED | `RunBatch_Fetch_...`、任务中心 realhost | — |

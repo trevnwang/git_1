@@ -7,8 +7,8 @@ using System.Text;
 namespace MbdGitTool.Host.Services;
 
 /// <summary>
-/// Token 本地加密（Windows DPAPI，CurrentUser），并兼容读取旧版 token.bin。
-/// 新配置在同一原子替换的文件中保存服务器地址和加密 Token。
+/// 旧版 Token 加解密（Windows DPAPI，CurrentUser），仅用于安全迁移旧版 token.bin/config.json。
+/// 新配置使用 Windows Credential Manager，不再持久化 DPAPI Token。
 /// </summary>
 public static class TokenStore
 {

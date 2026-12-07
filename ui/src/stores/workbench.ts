@@ -150,6 +150,7 @@ interface WorkbenchState {
   view: ViewMode
   selectMode: boolean
   checkedIds: string[]
+  selectionAnchorId: string
   trees: Record<RepoType, RepoTreePanelState>
   detail: RepoDetailVm | null
   detailStatus: 'idle' | 'loading' | 'ready' | 'error'
@@ -392,6 +393,7 @@ const state = reactive<WorkbenchState>({
   view: readStoredView(),
   selectMode: false,
   checkedIds: [],
+  selectionAnchorId: '',
   trees: {
     DESIGN: emptyTree('DESIGN'),
     IMPL: emptyTree('IMPL'),
@@ -1118,6 +1120,10 @@ function applySnapshotHeader(snapshot: SnapshotDto, options: { mockFallback: boo
   const components = snapshot.components.map(mapComponent)
   state.snapshotEmpty = components.length === 0
   state.components = components
+  const componentIds = new Set(components.map((component) => component.id))
+  state.checkedIds = state.checkedIds.filter((id) => componentIds.has(id))
+  if (state.selectionAnchorId && !componentIds.has(state.selectionAnchorId))
+    state.selectionAnchorId = ''
   if (components.length === 0) {
     state.selectedComponentId = ''
     resetCaches()
@@ -2185,24 +2191,70 @@ async function executeRepoAction(
 
 function toggleSelectMode(): void {
   state.selectMode = !state.selectMode
-  if (!state.selectMode) state.checkedIds = []
+  if (!state.selectMode) {
+    state.checkedIds = []
+    state.selectionAnchorId = ''
+  } else {
+    state.selectionAnchorId = state.selectedComponentId
+  }
 }
 
 function toggleChecked(id: string): void {
   const at = state.checkedIds.indexOf(id)
   if (at >= 0) state.checkedIds.splice(at, 1)
   else state.checkedIds.push(id)
-  if (state.checkedIds.length > 0) state.selectMode = true
+  state.selectMode = true
+  state.selectionAnchorId = id
+}
+
+function selectComponentFromCard(
+  id: string,
+  modifiers: { ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean },
+  visibleIds: string[],
+): void {
+  const index = visibleIds.indexOf(id)
+  if (modifiers.shiftKey) {
+    state.selectMode = true
+    const anchorIndex = visibleIds.indexOf(state.selectionAnchorId)
+    if (index < 0) {
+      state.checkedIds = []
+      state.selectionAnchorId = id
+    } else {
+      const start = anchorIndex < 0 ? index : Math.min(anchorIndex, index)
+      const end = anchorIndex < 0 ? index : Math.max(anchorIndex, index)
+      state.checkedIds = visibleIds.slice(start, end + 1)
+      if (anchorIndex < 0) state.selectionAnchorId = id
+    }
+    return
+  }
+
+  if (modifiers.ctrlKey || modifiers.metaKey) {
+    state.selectMode = true
+    const at = state.checkedIds.indexOf(id)
+    if (at >= 0) state.checkedIds.splice(at, 1)
+    else state.checkedIds.push(id)
+    state.selectionAnchorId = id
+    return
+  }
+
+  state.selectMode = false
+  state.checkedIds = []
+  state.selectionAnchorId = id
 }
 
 function clearChecked(): void {
   state.checkedIds = []
   state.selectMode = false
+  state.selectionAnchorId = ''
 }
 
 function selectAllVisible(): void {
+  const ids = visibleComponents().map((component) => component.id)
   state.selectMode = true
-  state.checkedIds = visibleComponents().map((component) => component.id)
+  state.checkedIds = ids
+  state.selectionAnchorId = ids.includes(state.selectedComponentId)
+    ? state.selectedComponentId
+    : (ids[0] ?? '')
 }
 
 // ───────────────────────────── M2b 任务中心（Job） ─────────────────────────────
@@ -2825,18 +2877,17 @@ function checkedComponentIds(): string[] {
 }
 
 /**
- * 批量目标（P1-3 修复）：
- * - 批量选择模式：**只**取勾选集合；0 勾选 = 空集合（不再隐式回退到当前选中组件）。
- * - 非选择模式（菜单/右键/卡片快捷入口）：显式作用于当前选中组件，确认对话框逐条列出目标。
+ * Global batch actions use only checked IDs; card-specific actions must pass their explicit card ID.
  */
-function batchTargetComponentIds(): string[] {
-  if (state.selectMode) return checkedComponentIds()
-  return state.selectedComponentId ? [state.selectedComponentId] : []
+function batchTargetComponentIds(explicitComponentIds?: string[]): string[] {
+  const targets = explicitComponentIds === undefined ? checkedComponentIds() : explicitComponentIds
+  const existing = new Set(state.components.map((component) => component.id))
+  return [...new Set(targets.filter((id) => existing.has(id)))]
 }
 
-/** 选择模式下 0 勾选：三处批量入口统一禁用并提示「先勾选组件」。 */
-function batchCommandsBlocked(): boolean {
-  return state.selectMode && checkedComponentIds().length === 0
+/** Global batch entry points block without checked IDs; context actions pass explicit card IDs. */
+function batchCommandsBlocked(explicitComponentIds?: string[]): boolean {
+  return batchTargetComponentIds(explicitComponentIds).length === 0
 }
 
 function batchSelectionCount(): number {
@@ -2844,20 +2895,20 @@ function batchSelectionCount(): number {
 }
 
 function batchCommandsHint(): string {
-  return state.selectMode ? '先勾选组件（批量命令只对已勾选组件生效）' : '请先选择组件'
+  return '先勾选组件（全局批量命令只对已勾选组件生效）'
 }
 
 /** 三处入口统一的批量动作可用性（P1-2：未实现项显式禁用 + 原因）。 */
-function batchActionState(kind: BatchKind): { enabled: boolean; title: string; blocked: boolean } {
+function batchActionState(kind: BatchKind, explicitComponentIds?: string[]): { enabled: boolean; title: string; blocked: boolean } {
   const def = batchActionDef(kind)
   if (def && !def.implemented) {
     return { enabled: false, blocked: false, title: def.title }
   }
-  if (batchCommandsBlocked()) {
-    return { enabled: false, blocked: true, title: `${batchCommandsHint()} [${batchActionLabel(kind)} 未提交]` }
-  }
   if (state.remoteOffline.offline && (kind === 'FETCH' || kind === 'PULL' || kind === 'SYNC')) {
     return { enabled: false, blocked: true, title: `离线/远程不可达：恢复连接并刷新后才能执行 ${kind}` }
+  }
+  if (batchCommandsBlocked(explicitComponentIds)) {
+    return { enabled: false, blocked: true, title: `${batchCommandsHint()} [${batchActionLabel(kind)} 未提交]` }
   }
   return { enabled: true, blocked: false, title: def?.title ?? batchActionLabel(kind) }
 }
@@ -3076,7 +3127,7 @@ function jobsApiUnavailable(): boolean {
  * 批量入口（BatchBar / 卡片右键 / 菜单）：先按 kind 走确认/参数对话框，
  * 用户确认后才调用 runBatch（未确认 = 0 写）。
  */
-function requestBatch(kind: BatchKind): void {
+function requestBatch(kind: BatchKind, explicitComponentIds?: string[]): void {
   if (state.pullReview.status !== 'idle') {
     notify('请先完成或停止 PULL 预检', 'warning')
     return
@@ -3095,15 +3146,9 @@ function requestBatch(kind: BatchKind): void {
     notify(`无法提交${jobKindLabel(kind)}：${state.jobsError}`, 'warning', 6_000)
     return
   }
-  const componentIds = batchTargetComponentIds()
+  const componentIds = batchTargetComponentIds(explicitComponentIds)
   if (componentIds.length === 0) {
-    // P1-3：选择模式 0 勾选时禁用并提示，不隐式回退到当前组件。
-    notify(
-      state.selectMode
-        ? `先勾选组件：${batchActionLabel(kind)}未提交（批量选择模式下只对已勾选组件生效）`
-        : '请先选择组件',
-      'warning',
-    )
+    notify(`先勾选组件：${batchActionLabel(kind)}未提交（未使用当前焦点组件回退）`, 'warning')
     return
   }
   switch (kind) {
@@ -3876,11 +3921,10 @@ async function executeRestoreBackupRef(
 
 function cardContextMenu(event: MouseEvent, componentId: string): void {
   if (state.selectedComponentId !== componentId) void selectComponent(componentId)
-  // P1-2/P1-3：批量项与 BatchBar/菜单栏同一清单；选择模式 0 勾选时统一禁用并给出原因。
   const batchItems = BATCH_ACTIONS.map((action) => {
-    const availability = batchActionState(action.kind)
+    const availability = batchActionState(action.kind, [componentId])
     return {
-      key: `component.${action.kind}`,
+      key: `component.${action.kind}:${encodeURIComponent(componentId)}`,
       label: `${action.label}…`,
       title: availability.title,
       disabled: !availability.enabled,
@@ -4214,6 +4258,11 @@ function openInExplorer(): void {
 
 function command(key: string): void {
   state.menuOpen = null
+  const cardAction = /^component\.([A-Z]+):(.+)$/.exec(key)
+  if (cardAction) {
+    requestBatch(cardAction[1] as BatchKind, [decodeURIComponent(cardAction[2])])
+    return
+  }
   switch (key) {
     case 'file.openWorkspace':
       notify('打开工作区：由 Host 配置（文件选择器将在后续版本接入）', 'info', 3200)
@@ -4511,6 +4560,7 @@ export interface WorkbenchStore {
   toggleChecked: typeof toggleChecked
   clearChecked: typeof clearChecked
   selectAllVisible: typeof selectAllVisible
+  selectComponentFromCard: typeof selectComponentFromCard
   // M2b 任务中心 / 批量入口
   initJobs: typeof initJobs
   refreshJobs: typeof refreshJobs
@@ -4664,6 +4714,7 @@ export const workbench: WorkbenchStore = {
   toggleChecked,
   clearChecked,
   selectAllVisible,
+  selectComponentFromCard,
   initJobs,
   refreshJobs,
   refreshTaskCenter,

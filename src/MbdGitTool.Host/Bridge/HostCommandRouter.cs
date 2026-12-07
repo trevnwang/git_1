@@ -162,7 +162,13 @@ public sealed class HostCommandRouter : IDisposable
     {
         ArgumentNullException.ThrowIfNull(config);
         _snapshots = snapshots ?? throw new ArgumentNullException(nameof(snapshots));
-        _configEditor = configEditor ?? new ConfigEditService(_snapshots.Config);
+        _configEditor = configEditor ?? new ConfigEditService(
+            _snapshots.Config,
+            configPath: null,
+            tokenProtector: null,
+            environment: null,
+            tokenReader: null,
+            credentialStore: WindowsCredentialStore.Instance);
         _restart = restart;
         _treeGit = treeGit;
         _treeLauncher = launcher;

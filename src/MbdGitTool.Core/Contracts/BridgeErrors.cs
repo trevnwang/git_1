@@ -60,6 +60,7 @@ public static class BridgeErrorCodes
     public const string DeletePartial = "E_DELETE_PARTIAL";
     public const string RepairFailed = "E_REPAIR_FAILED";
     public const string RecloneFailed = "E_RECLONE_FAILED";
+    public const string TargetConflict = "E_TARGET_CONFLICT";
 }
 
 /// <summary>桥错误：<c>code</c> 稳定错误码 + 人类可读 <c>message</c> + 可选 <c>details</c>（诊断/确认流程）。</summary>

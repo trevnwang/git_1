@@ -572,11 +572,12 @@ public sealed partial class BatchOperationService
                 pathError?.Message ?? "CLONE 目标路径非法");
         }
 
-        if (Directory.Exists(targetPath))
+        var existingTarget = await InspectCloneTargetAsync(targetPath, repoName, cancellationToken).ConfigureAwait(false);
+        if (existingTarget.Exists)
         {
-            return Skip(
-                BridgeErrorCodes.ActionNotAllowed,
-                $"目标目录已存在：{repoName}，跳过 CLONE（不覆盖）");
+            return existingTarget.IsMatchingRepository
+                ? Skip(BridgeErrorCodes.ActionNotAllowed, $"目标已是匹配的 Git 仓库：{repoName}，跳过 CLONE（未修改）")
+                : Failed(BridgeErrorCodes.TargetConflict, existingTarget.Message);
         }
 
         var baseUrl = _config.GiteaBaseUrl?.Trim().TrimEnd('/');
@@ -642,6 +643,14 @@ public sealed partial class BatchOperationService
         if (!remoteCheck.Success)
         {
             return ClassifyCloneFailure(remoteCheck, repoName);
+        }
+
+        existingTarget = await InspectCloneTargetAsync(targetPath, repoName, cancellationToken).ConfigureAwait(false);
+        if (existingTarget.Exists)
+        {
+            return existingTarget.IsMatchingRepository
+                ? Skip(BridgeErrorCodes.ActionNotAllowed, $"目标已是匹配的 Git 仓库：{repoName}，跳过 CLONE（未修改）")
+                : Failed(BridgeErrorCodes.TargetConflict, existingTarget.Message);
         }
 
         var clone = await _git
@@ -1292,10 +1301,11 @@ public sealed partial class BatchOperationService
             return PreviewResult("CLONE 目标路径非法，实际执行将 FAILED（E_PATH_INVALID）");
         }
 
-        if (Directory.Exists(targetPath))
-        {
-            return PreviewResult($"{repoName}：目标目录已存在，实际执行将 SKIPPED（不覆盖）");
-        }
+        var existingTarget = await InspectCloneTargetAsync(targetPath, repoName, cancellationToken).ConfigureAwait(false);
+        if (existingTarget.Exists)
+            return existingTarget.IsMatchingRepository
+                ? PreviewResult($"{repoName}：已是匹配的 Git 仓库，实际执行将 SKIPPED（未修改）")
+                : PreviewResult($"{existingTarget.Message}，实际执行将 FAILED（E_TARGET_CONFLICT）");
 
         var baseUrl = _config.GiteaBaseUrl?.Trim().TrimEnd('/');
         var org = _config.GiteaOrg?.Trim();
@@ -1313,6 +1323,82 @@ public sealed partial class BatchOperationService
         }
 
         return PreviewResult($"DRY_RUN 预览（未克隆）：将 clone {componentId.Trim()}_{repoType} 到工作区 {repoName}；远端零写");
+    }
+
+    private async Task<(bool Exists, bool IsMatchingRepository, string Message)> InspectCloneTargetAsync(
+        string targetPath,
+        string repoName,
+        CancellationToken cancellationToken)
+    {
+        if (!Directory.Exists(targetPath) && !File.Exists(targetPath))
+            return (false, false, string.Empty);
+
+        var conflict = $"CLONE 目标已存在但不能确认是 {repoName} 的 Gitea 仓库：{targetPath}。未修改现有内容；请人工核对或使用显式修复流程";
+        if (!Directory.Exists(targetPath))
+            return (true, false, conflict);
+
+        var gitMarker = Path.Combine(targetPath, ".git");
+        if (!Directory.Exists(gitMarker) && !File.Exists(gitMarker))
+            return (true, false, conflict);
+
+        var root = await _git.RunAsync(targetPath, new[] { "rev-parse", "--show-toplevel" }, cancellationToken)
+            .ConfigureAwait(false);
+        if (root.Canceled && cancellationToken.IsCancellationRequested)
+            throw new OperationCanceledException(cancellationToken);
+        if (!root.Success || !PathEquals(root.TrimmedStdout, targetPath))
+            return (true, false, conflict);
+
+        var origin = await _git.RunAsync(targetPath, new[] { "remote", "get-url", "origin" }, cancellationToken)
+            .ConfigureAwait(false);
+        if (origin.Canceled && cancellationToken.IsCancellationRequested)
+            throw new OperationCanceledException(cancellationToken);
+        if (!origin.Success || !CloneOriginMatches(origin.TrimmedStdout, repoName))
+            return (true, false, conflict);
+
+        return (true, true, string.Empty);
+    }
+
+    private bool CloneOriginMatches(string origin, string repoName)
+    {
+        var baseUrl = _config.GiteaBaseUrl?.Trim().TrimEnd('/');
+        if (Uri.TryCreate(baseUrl, UriKind.Absolute, out var configuredBase)
+            && configuredBase.Scheme == Uri.UriSchemeFile
+            && !string.IsNullOrWhiteSpace(_config.GiteaOrg)
+            && Uri.TryCreate($"{baseUrl}/{_config.GiteaOrg.Trim()}/{repoName}.git", UriKind.Absolute, out var expected))
+        {
+            return Uri.TryCreate(origin, UriKind.Absolute, out var actual)
+                && Uri.Compare(
+                    expected,
+                    actual,
+                    UriComponents.AbsoluteUri,
+                    UriFormat.UriEscaped,
+                    StringComparison.OrdinalIgnoreCase) == 0;
+        }
+
+        if (!Uri.TryCreate(origin, UriKind.Absolute, out var remote)
+            || (remote.Scheme != Uri.UriSchemeHttp && remote.Scheme != Uri.UriSchemeHttps))
+            return false;
+
+        return LocalScanner.OriginMatches(
+            origin,
+            repoName,
+            LocalScanner.BuildGiteaBaseUri(_config),
+            _config);
+    }
+
+    private static bool PathEquals(string left, string right)
+    {
+        try
+        {
+            return string.Equals(
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(left)),
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(right)),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
+        {
+            return false;
+        }
     }
 
     private BatchItemResult PreviewRestore(string repoName, StoredJobArguments arguments)

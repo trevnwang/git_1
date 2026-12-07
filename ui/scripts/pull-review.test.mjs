@@ -224,6 +224,8 @@ test('offline state disables network-dependent pull and sync but keeps local act
       { repoType: 'IMPL', state: 'SYNCED', headSha: 'abc', stagedCount: 1 },
     ] }]
     w.state.selectedComponentId = 'Alpha'
+    w.state.selectMode = true
+    w.state.checkedIds = ['Alpha']
     w.state.hostActionsStatus = 'ready'
     w.state.hostActions.IMPL = Object.fromEntries(
       ['PULL', 'FETCH', 'CHKOUT', 'COMMIT', 'PUSH'].map(action => [

@@ -20,12 +20,12 @@ public enum ConfigFileOverrides
 
 /// <summary>
 /// 应用配置（M1，SRS §9.1 / 附录 D）。
-/// <para>配置文件：<c>%LOCALAPPDATA%\MbdGitTool\config.json</c>，字段 <c>workspaceRoot</c> / <c>gitea.baseUrl</c> / <c>gitea.aliases</c> / <c>gitea.org</c> / DPAPI 加密的 <c>gitea.protectedToken</c>；</para>
-/// <para>兼容读取旧版 <c>gitea.token</c> 或同目录 <c>token.bin</c>，成功保存时迁移。</para>
+/// <para>配置文件：<c>%LOCALAPPDATA%\MbdGitTool\config.json</c>，字段 <c>workspaceRoot</c> / <c>gitea.baseUrl</c> / <c>gitea.aliases</c> / <c>gitea.org</c> / Credential Manager 凭据目标引用；不保存 Token 或其 DPAPI 密文。</para>
+/// <para>兼容读取旧版 DPAPI <c>gitea.protectedToken</c>、明文 <c>gitea.token</c> 或同目录 <c>token.bin</c>，成功迁移后清理旧副本。</para>
 /// <para>环境变量覆盖：<c>MBD_WORKSPACE_ROOT</c> / <c>MBD_GITEA_URL</c> / <c>MBD_GITEA_ORG</c> / <c>MBD_GITEA_TOKEN</c>；</para>
 /// <para><b>安全约束：token 禁止写入日志</b>（<see cref="ToString"/> 已脱敏，调用方也不得打印原值）。</para>
 /// </summary>
-public sealed record AppConfig
+public sealed partial record AppConfig
 {
     public string? WorkspaceRoot { get; init; }
 
@@ -99,6 +99,9 @@ public sealed record AppConfig
     /// <summary>配置加载问题（文件缺失/JSON 非法等）；不影响环境变量覆盖后的可用配置。</summary>
     public string? LoadError { get; init; }
 
+    [JsonIgnore]
+    public bool CredentialScopeMismatch { get; init; }
+
     /// <summary>规范化审计保留天数（缺省/越界回落到默认；读取方也应按范围夹取）。</summary>
     public int EffectiveAuditRetentionDays => ClampDays(AuditRetentionDays, DefaultAuditRetentionDays, min: 90, max: 3650);
 
@@ -128,7 +131,8 @@ public sealed record AppConfig
     public static AppConfig Load(string? configPath = null)
     {
         var path = configPath ?? DefaultConfigPath;
-        return Load(path, Environment.GetEnvironmentVariable, () => TokenStore.LoadForConfig(path));
+        return Load(path, Environment.GetEnvironmentVariable, () => TokenStore.LoadForConfig(path),
+            WindowsCredentialStore.Instance);
     }
 
     public static AppConfig Load(string? configPath, Func<string, string?> environment, Func<string?> tokenReader)
@@ -224,8 +228,16 @@ public sealed record AppConfig
         };
     }
 
+    public static AppConfig Load(
+        string? configPath,
+        Func<string, string?> environment,
+        Func<string?> tokenReader,
+        ICredentialStore credentialStore) =>
+        LoadCredentialAware(configPath, environment, tokenReader, credentialStore);
+
     /// <summary>
-    /// 原子保存用户配置及其 DPAPI 加密的 Token；兼容迁移旧版 token.bin 和明文配置。
+    /// 原子保存用户配置及凭据引用；传入 Credential Manager 时 Token 不写入配置文件。
+    /// 不传凭据存储时保留旧版 DPAPI 兼容路径，仅供遗留调用迁移。
     /// <para><paramref name="token"/> 为 null/空且 <paramref name="clearToken"/>=false 时保留已有 Token。</para>
     /// <para>旧凭据无法安全清理时返回 false；配置可能已提交。</para>
     /// </summary>
@@ -238,8 +250,13 @@ public sealed record AppConfig
         bool preserveExistingSettings = false,
         ConfigFileOverrides preservedOverrides = ConfigFileOverrides.None,
         Func<string?>? tokenReader = null,
-        Action<string, string>? atomicReplace = null)
+        Action<string, string>? atomicReplace = null,
+        ICredentialStore? credentialStore = null)
     {
+        if (credentialStore is not null)
+            return SaveWithCredentialStore(config, token, clearToken, configPath, preserveExistingSettings,
+                preservedOverrides, tokenReader, atomicReplace, credentialStore);
+
         string? stagedPath = null;
         string? attemptedPath = null;
         string? stagedJson = null;
@@ -619,6 +636,7 @@ public sealed record AppConfig
     private sealed class GiteaConfig
     {
         private string? _protectedToken;
+        private string? _credentialTarget;
 
         public string? BaseUrl { get; set; }
 
@@ -626,11 +644,13 @@ public sealed record AppConfig
 
         public string? Org { get; set; }
 
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? Token { get; set; }
 
         [JsonIgnore]
         public bool HasProtectedToken { get; private set; }
 
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? ProtectedToken
         {
             get => _protectedToken;
@@ -638,6 +658,20 @@ public sealed record AppConfig
             {
                 _protectedToken = value;
                 HasProtectedToken = true;
+            }
+        }
+
+        [JsonIgnore]
+        public bool HasCredentialTarget { get; private set; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? CredentialTarget
+        {
+            get => _credentialTarget;
+            set
+            {
+                _credentialTarget = value;
+                HasCredentialTarget = true;
             }
         }
 

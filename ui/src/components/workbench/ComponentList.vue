@@ -33,6 +33,9 @@ const facetStates = computed(() => {
 const selectedIndex = computed(() =>
   visible.value.findIndex((component) => component.id === state.selectedComponentId),
 )
+const visibleCheckedCount = computed(() =>
+  visible.value.filter((component) => state.checkedIds.includes(component.id)).length,
+)
 
 function measure(): void {
   compact.value = window.innerHeight < 800
@@ -81,12 +84,21 @@ function focusLast(): void {
 
 async function quick(componentId: string, command: 'SYNC' | 'CREATE'): Promise<void> {
   if (state.selectedComponentId !== componentId) await w.selectComponent(componentId)
-  w.requestBatch(command)
+  w.requestBatch(command, [componentId])
 }
 
 function selectRepoFacet(event: Event): void {
   const value = (event.target as HTMLSelectElement).value
   w.setFilterRepoType(value ? (value as RepoType) : null)
+}
+
+function selectCard(componentId: string, event: MouseEvent): void {
+  w.selectComponentFromCard(componentId, {
+    ctrlKey: event.ctrlKey,
+    metaKey: event.metaKey,
+    shiftKey: event.shiftKey,
+  }, visible.value.map((component) => component.id))
+  if (state.selectedComponentId !== componentId) void w.selectComponent(componentId)
 }
 </script>
 
@@ -172,6 +184,7 @@ function selectRepoFacet(event: Event): void {
       role="listbox"
       aria-label="组件列表（CI 不影响卡片底色）"
       tabindex="0"
+      :aria-multiselectable="state.selectMode ? 'true' : undefined"
       :aria-activedescendant="selectedIndex >= 0 ? `card-${visible[selectedIndex]?.id}` : undefined"
       @scroll="rows.onScroll"
       @keydown.down.prevent="move(1)"
@@ -200,7 +213,7 @@ function selectRepoFacet(event: Event): void {
             :selected="component.id === state.selectedComponentId"
             :checked="state.checkedIds.includes(component.id)"
             :select-mode="state.selectMode"
-            @select="w.selectComponent(component.id)"
+            @select="selectCard(component.id, $event)"
             @detail="w.openComponentDrawer(component.id)"
             @check="w.toggleChecked(component.id)"
             @quick="quick(component.id, $event)"
@@ -211,8 +224,13 @@ function selectRepoFacet(event: Event): void {
     </div>
 
     <footer v-if="state.selectMode" class="select-hint">
-      <span>已选 {{ state.checkedIds.length }} / {{ visible.length }}</span>
-      <button type="button" class="head-btn" @click="w.selectAllVisible()">全选结果</button>
+      <span>已选 {{ state.checkedIds.length }} 项 · 当前结果 {{ visibleCheckedCount }}/{{ visible.length }}</span>
+      <button
+        type="button"
+        class="head-btn"
+        title="以当前筛选和排序结果替换批量选择"
+        @click="w.selectAllVisible()"
+      >全选当前结果</button>
       <button type="button" class="head-btn" @click="w.clearChecked()">✕ 清除</button>
     </footer>
   </section>
