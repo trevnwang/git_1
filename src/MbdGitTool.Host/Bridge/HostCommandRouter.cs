@@ -218,7 +218,9 @@ public sealed class HostCommandRouter : IDisposable
                 _deliveredIndex = null;
                 InvalidateCaches();
             },
-            journal: _journal, baseline: new BaselineSnapshotService(_snapshots.Config));
+            journal: _journal,
+            baseline: new BaselineSnapshotService(_snapshots.Config),
+            tryRunIfManaged: _management.TryRunIfManaged);
         _jobs.EventSink = OnJobUpdated;
         _pullReviews = new PullReviewService(_snapshots, _actions, _jobs, _lifetime.Token);
 
@@ -809,6 +811,7 @@ public sealed class HostCommandRouter : IDisposable
                     if (!ok) return CommandResult.Failure(error!);
                     _audit.Record("COMPONENT_BIND", ids, null, null, null, null, true, null, 0,
                         actor: Environment.UserName, requestId: Guid.NewGuid().ToString("N"), result: "OK");
+                    InvalidateCaches();
                     return CommandResult.Success(new
                     {
                         componentId = ids,
@@ -868,6 +871,7 @@ public sealed class HostCommandRouter : IDisposable
                         }
                         var (markOk, markError) = _management.MarkDeleted(componentId);
                         if (!markOk) return CommandResult.Failure(markError!);
+                        InvalidateCaches();
                         _audit.Record("COMPONENT_UNBIND", componentId, null, null, null, null, true,
                             null, 0, actor: Environment.UserName, requestId: Guid.NewGuid().ToString("N"), jobId: jobId, result: "OK");
                         return CommandResult.Success(new { componentId, mode = "LOCAL_DELETE", jobId, state = job.State, isManaged = false, isDeleted = true, items = job.Items });
@@ -876,6 +880,7 @@ public sealed class HostCommandRouter : IDisposable
                         return CommandResult.Failure(BridgeErrorCodes.InvalidArgument, "mode 必须是 STOP_MANAGE 或 LOCAL_DELETE");
                     var (ok, error) = _management.StopManage(componentId);
                     if (!ok) return CommandResult.Failure(error!);
+                    InvalidateCaches();
                     _audit.Record("COMPONENT_UNBIND", componentId, null, null, null, null, true, null, 0,
                         actor: Environment.UserName, requestId: Guid.NewGuid().ToString("N"), result: "STOP_MANAGE");
                     return CommandResult.Success(new { componentId, mode = "STOP_MANAGE", isManaged = false, isDeleted = false });
@@ -884,6 +889,10 @@ public sealed class HostCommandRouter : IDisposable
             case "undoCreate":
                 {
                     var parsedUndo = ParseParams<UndoCreateParams>(parameters);
+                    var managementError = EnsureJobTargetsManaged(
+                        parsedUndo.JobId,
+                        item => item.State == "OK" && !string.IsNullOrWhiteSpace(item.BaselineRef));
+                    if (managementError is not null) return managementError;
                     return _jobs.RunCreateUndo(parsedUndo.JobId);
                 }
             case "getComponentManagement":
@@ -970,6 +979,8 @@ public sealed class HostCommandRouter : IDisposable
             case "runRepoAction":
                 {
                     var parsed = ParseParams<RunRepoActionParams>(parameters);
+                    var managementError = EnsureManagedComponents(new[] { parsed.ComponentId });
+                    if (managementError is not null) return managementError;
                     var requestId = Guid.NewGuid().ToString("N");
                     var actor = Environment.UserName;
 
@@ -1056,17 +1067,30 @@ public sealed class HostCommandRouter : IDisposable
                 {
                     // 仅受理入队（不等待执行；执行在 JobEngine 后台 worker，事件走 JOB_UPDATED）。
                     var parsed = ParseParams<RunBatchParams>(parameters);
+                    var managementError = EnsureManagedComponents(parsed.ComponentIds);
+                    if (managementError is not null) return managementError;
                     return _jobs.RunBatch(parsed);
                 }
 
             case "beginPullReview":
-                return _pullReviews.Begin(ParseParams<BeginPullReviewParams>(parameters));
+                {
+                    var parsed = ParseParams<BeginPullReviewParams>(parameters);
+                    var managementError = EnsureManagedComponents(parsed.ComponentIds);
+                    if (managementError is not null) return managementError;
+                    return _pullReviews.Begin(parsed);
+                }
             case "getPullReview":
                 return _pullReviews.Get(ParseParams<GetPullReviewParams>(parameters));
             case "setPullReviewChoices":
                 return _pullReviews.SetChoices(ParseParams<SetPullReviewChoicesParams>(parameters));
             case "executePullReview":
-                return _pullReviews.Execute(ParseParams<PullReviewIdParams>(parameters));
+                {
+                    var parsed = ParseParams<PullReviewIdParams>(parameters);
+                    var targets = _pullReviews.GetTargetComponentIds(parsed.ReviewId);
+                    var managementError = EnsureManagedComponents(targets);
+                    if (managementError is not null) return managementError;
+                    return _pullReviews.Execute(parsed);
+                }
             case "cancelPullReview":
                 return await _pullReviews.CancelAsync(ParseParams<PullReviewIdParams>(parameters), cancellationToken)
                     .ConfigureAwait(false);
@@ -1124,6 +1148,10 @@ public sealed class HostCommandRouter : IDisposable
             case "retryFailed":
                 {
                     var parsed = ParseParams<RetryFailedParams>(parameters);
+                    var managementError = EnsureJobTargetsManaged(
+                        parsed.JobId,
+                        item => item.State is "FAILED" or "INTERRUPTED" or "CANCELED");
+                    if (managementError is not null) return managementError;
                     return _jobs.RetryFailed(parsed);
                 }
 
@@ -1170,6 +1198,8 @@ public sealed class HostCommandRouter : IDisposable
                 {
                     // FR-OP-11/AC-OP-30：预检 → 当前 HEAD 备份到 refs/backup/restore/<ts>/<TYPE> → reset --hard <ref>。
                     var parsed = ParseParams<RestoreBackupRefParams>(parameters);
+                    var managementError = EnsureManagedComponents(new[] { parsed.ComponentId });
+                    if (managementError is not null) return managementError;
                     if (parsed.Confirm != true)
                     {
                         return CommandResult.Failure(
@@ -1430,13 +1460,17 @@ public sealed class HostCommandRouter : IDisposable
     {
         lock (_treeCacheSync)
         {
-            var index = _snapshots.Index;
-            if (_treeGeneration is null || !ReferenceEquals(_treeGeneration.Index, index))
+            var sourceIndex = _snapshots.Index;
+            if (_treeGeneration is null || !ReferenceEquals(_treeGeneration.Index, sourceIndex))
             {
+                var filteredSnapshot = sourceIndex.Snapshot is null
+                    ? null
+                    : ApplyManagementFilter(sourceIndex.Snapshot);
+                var treeIndex = SnapshotIndex.Build(filteredSnapshot);
                 var annotations = new GitStatusIndex(_treeGit);
-                Func<SnapshotIndex> indexProvider = () => index;
+                Func<SnapshotIndex> indexProvider = () => treeIndex;
                 _treeGeneration = new TreeGeneration(
-                    index,
+                    sourceIndex,
                     new RepoTreeService(indexProvider, _paths!, _reader, annotations),
                     new WorkspaceTreeService(indexProvider, _paths!, _reader, annotations),
                     new OpenPathService(_paths!, indexProvider, annotations, _treeLauncher));
@@ -1701,6 +1735,38 @@ public sealed class HostCommandRouter : IDisposable
             Components = components,
             Counts = new CountsDto(components.Count, repos, missing)
         };
+    }
+
+    private CommandResult? EnsureManagedComponents(IEnumerable<string?>? componentIds)
+    {
+        if (componentIds is null) return null;
+
+        foreach (var componentId in componentIds
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Select(value => value!.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (!_management.IsManaged(componentId))
+            {
+                return CommandResult.Failure(
+                    BridgeErrorCodes.ActionNotAllowed,
+                    $"组件 {componentId} 已停止管理，不能执行仓库写操作");
+            }
+        }
+
+        return null;
+    }
+
+    private CommandResult? EnsureJobTargetsManaged(string? jobId, Func<JobItemDto, bool> isTarget)
+    {
+        if (string.IsNullOrWhiteSpace(jobId)) return null;
+
+        var result = _jobs.GetJob(new GetJobParams(jobId));
+        if (!result.Ok) return result;
+        if (result.Data is not JobDto job)
+            return CommandResult.Failure(BridgeErrorCodes.Internal, "无法读取作业目标组件");
+
+        return EnsureManagedComponents(job.Items.Where(isTarget).Select(item => item.ComponentId));
     }
 
     private sealed record BackupReviewPageParams(int Limit = 50, int Offset = 0);

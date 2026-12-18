@@ -163,6 +163,17 @@ internal sealed class PullReviewService : IDisposable
         }
     }
 
+    public IReadOnlyList<string>? GetTargetComponentIds(string? reviewId)
+    {
+        lock (_sync)
+        {
+            if (!TryFind(reviewId, out var review, out _)) return null;
+            return review.Targets.Select(target => target.Component)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        }
+    }
+
     public async Task<CommandResult> CancelAsync(PullReviewIdParams parameters, CancellationToken cancellationToken)
     {
         Review review;

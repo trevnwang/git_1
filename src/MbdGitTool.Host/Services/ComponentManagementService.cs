@@ -18,6 +18,7 @@ public sealed class ComponentManagementService
     private static readonly string[] RepoTypes = { "DESIGN", "IMPL", "MIL", "SIL" };
     private readonly AppConfig _config;
     private readonly AuditDatabase _database;
+    private readonly object _managementStateSync = new();
 
     public ComponentManagementService(AppConfig config)
     {
@@ -29,6 +30,26 @@ public sealed class ComponentManagementService
     public AuditDatabase Database => _database;
 
     public IReadOnlyList<AuditDatabase.ComponentManagementRecord> List() => _database.ListComponentManagement();
+
+    public bool IsManaged(string componentId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(componentId);
+        lock (_managementStateSync)
+            return IsManagedUnsafe(componentId.Trim());
+    }
+
+    public bool TryRunIfManaged(string componentId, Action startOperation)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(componentId);
+        ArgumentNullException.ThrowIfNull(startOperation);
+
+        lock (_managementStateSync)
+        {
+            if (!IsManagedUnsafe(componentId.Trim())) return false;
+            startOperation();
+            return true;
+        }
+    }
 
     /// <summary>纳入：远程只读校验四仓；缺仓允许纳入但标记 missingRepos。</summary>
     public async Task<(bool Ok, BridgeError? Error, IReadOnlyList<string> Missing, string? DisplayName)> BindAsync(
@@ -50,9 +71,13 @@ public sealed class ComponentManagementService
             var missing = expected.Keys.Where(name => !found.Contains(name)).OrderBy(name => name, StringComparer.Ordinal).ToList();
             if (found.Count == 0)
                 return (false, new BridgeError(BridgeErrorCodes.RemoteNotFound, $"远程不存在组件 {id} 的任何四仓"), missing, displayName);
-            var ok = _database.UpsertComponentManagement(new AuditDatabase.ComponentManagementRecord(
-                id, displayName?.Trim(), IsManaged: true, IsDeleted: false,
-                UpdatedAt: DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)));
+            bool ok;
+            lock (_managementStateSync)
+            {
+                ok = _database.UpsertComponentManagement(new AuditDatabase.ComponentManagementRecord(
+                    id, displayName?.Trim(), IsManaged: true, IsDeleted: false,
+                    UpdatedAt: DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)));
+            }
             if (!ok)
                 return (false, new BridgeError(BridgeErrorCodes.Internal, "组件管理状态写入失败"), missing, displayName);
             return (true, null, missing, displayName);
@@ -79,26 +104,49 @@ public sealed class ComponentManagementService
         var id = componentId?.Trim();
         if (string.IsNullOrWhiteSpace(id))
             return (false, new BridgeError(BridgeErrorCodes.InvalidArgument, "缺少 componentId"));
-        var ok = _database.UpsertComponentManagement(new AuditDatabase.ComponentManagementRecord(
-            id, null, IsManaged: false, IsDeleted: false,
-            UpdatedAt: DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)));
+        bool ok;
+        lock (_managementStateSync)
+        {
+            ok = _database.UpsertComponentManagement(new AuditDatabase.ComponentManagementRecord(
+                id, null, IsManaged: false, IsDeleted: false,
+                UpdatedAt: DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)));
+        }
         return ok ? (true, null) : (false, new BridgeError(BridgeErrorCodes.Internal, "组件管理状态写入失败"));
     }
 
     /// <summary>LOCAL_DELETE 全部成功/已不存在后标记已移出。</summary>
     public (bool Ok, BridgeError? Error) MarkDeleted(string componentId)
     {
-        var ok = _database.UpsertComponentManagement(new AuditDatabase.ComponentManagementRecord(
-            componentId, null, IsManaged: false, IsDeleted: true,
-            UpdatedAt: DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)));
+        bool ok;
+        lock (_managementStateSync)
+        {
+            ok = _database.UpsertComponentManagement(new AuditDatabase.ComponentManagementRecord(
+                componentId, null, IsManaged: false, IsDeleted: true,
+                UpdatedAt: DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)));
+        }
         return ok ? (true, null) : (false, new BridgeError(BridgeErrorCodes.Internal, "组件管理状态写入失败"));
     }
 
     /// <summary>默认视图：只保留 is_managed=1 且 is_deleted=0；无记录视为默认管理（兼容旧安装）。</summary>
     public IReadOnlyList<string> HiddenComponentIds()
     {
-        var rows = _database.ListComponentManagement();
-        return rows.Where(row => !row.IsManaged || row.IsDeleted)
-            .Select(row => row.ComponentId).ToHashSet(StringComparer.OrdinalIgnoreCase).ToList();
+        lock (_managementStateSync)
+        {
+            if (!_database.TryListComponentManagement(out var rows))
+                throw new InvalidOperationException("组件管理状态不可用，无法生成受控组件视图");
+
+            return rows.Where(row => !row.IsManaged || row.IsDeleted)
+                .Select(row => row.ComponentId).ToHashSet(StringComparer.OrdinalIgnoreCase).ToList();
+        }
+    }
+
+    private bool IsManagedUnsafe(string componentId)
+    {
+        if (!_database.TryListComponentManagement(out var rows))
+            throw new InvalidOperationException("组件管理状态不可用，已阻止仓库操作");
+
+        var record = rows.FirstOrDefault(item =>
+            item.ComponentId.Equals(componentId, StringComparison.OrdinalIgnoreCase));
+        return record is null || (record.IsManaged && !record.IsDeleted);
     }
 }

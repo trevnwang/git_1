@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using MbdGitTool.Core.Contracts;
 using MbdGitTool.Host.Bridge;
 using MbdGitTool.Host.Services;
+using Microsoft.Data.Sqlite;
 
 namespace MbdGitTool.Host.Tests;
 
@@ -41,6 +42,189 @@ public sealed class HostCommandRouterTests
         Assert.NotNull(snapshot.Freshness);
         Assert.NotNull(snapshot.Capabilities);
         Assert.True(snapshot.Capabilities!.RepoActions);
+    }
+
+    [Fact]
+    public async Task StopManage_ProjectsAllFourRepositoriesIntoUnmanagedFolderTree()
+    {
+        using var workspace = new TempWorkspace();
+        const string componentId = "CF100A_IgnoreMe";
+        var repoNames = new[] { "Design", "Impl", "MIL", "SIL" }
+            .Select(type => $"{componentId}_{type}")
+            .ToArray();
+        foreach (var repoName in repoNames)
+        {
+            var repo = workspace.Dir(repoName);
+            TestGit.InitRepo(repo);
+            TestGit.Run(repo, "remote", "add", "origin",
+                $"https://gitea.example.test/RTCRepos/{repoName}.git");
+        }
+
+        var config = TestAudit.NewConfig(workspace.Root);
+        using var snapshots = new SnapshotService(config);
+        using var router = new HostCommandRouter(config, snapshots, new RecordingLauncher());
+
+        var before = Assert.IsType<SnapshotDto>((await CallAsync(router, "getSnapshot", null)).Data);
+        Assert.Contains(before.Components, component => component.ComponentId == componentId);
+        var initialTree = Assert.IsType<WorkspaceTreeDto>(
+            (await CallAsync(router, "getWorkspaceTree", new { path = string.Empty })).Data);
+        Assert.Contains(initialTree.Entries, node => node.Kind == "COMPONENT" && node.Name == componentId);
+
+        var ignored = await CallAsync(router, "unbindComponent", new { componentId, mode = "STOP_MANAGE" });
+        Assert.True(ignored.Ok, ignored.Error?.Message);
+
+        var after = Assert.IsType<SnapshotDto>((await CallAsync(router, "getSnapshot", null)).Data);
+        Assert.DoesNotContain(after.Components, component => component.ComponentId == componentId);
+        var tree = Assert.IsType<WorkspaceTreeDto>(
+            (await CallAsync(router, "getWorkspaceTree", new { path = string.Empty })).Data);
+        Assert.DoesNotContain(tree.Entries, node => node.Kind == "COMPONENT" && node.Name == componentId);
+        var unmanaged = Assert.Single(tree.Entries, node => node.Kind == "UNBOUND_GROUP");
+        foreach (var repoName in repoNames)
+        {
+            Assert.Contains(unmanaged.Children!, node => node.Name == repoName);
+            Assert.True(Directory.Exists(Path.Combine(workspace.Root, repoName)));
+        }
+    }
+
+    [Fact]
+    public void IsManaged_FailsClosedWhenManagementStateCannotBeRead()
+    {
+        using var workspace = new TempWorkspace();
+        var config = TestAudit.NewConfig(workspace.Root);
+        var management = new ComponentManagementService(config);
+        Assert.True(management.Database.Available);
+
+        using (var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = config.DatabasePath
+        }.ToString()))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "DROP TABLE component_management;";
+            command.ExecuteNonQuery();
+        }
+
+        Assert.Throws<InvalidOperationException>(() => management.IsManaged("CF100A_IgnoreMe"));
+        Assert.Throws<InvalidOperationException>(() => management.HiddenComponentIds());
+    }
+
+    [Fact]
+    public async Task ManagementStartGate_LinearizesItemStartAgainstStopManage()
+    {
+        using var workspace = new TempWorkspace();
+        var management = new ComponentManagementService(TestAudit.NewConfig(workspace.Root));
+        const string componentId = "CF100A_IgnoreMe";
+        var startEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStart = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var startTask = Task.Run(() => management.TryRunIfManaged(componentId, () =>
+        {
+            startEntered.TrySetResult();
+            releaseStart.Task.GetAwaiter().GetResult();
+        }));
+
+        await startEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var stopAttempted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopTask = Task.Run(() =>
+        {
+            stopAttempted.TrySetResult();
+            return management.StopManage(componentId);
+        });
+        await stopAttempted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(50);
+        Assert.False(stopTask.IsCompleted);
+
+        releaseStart.TrySetResult();
+        Assert.True(await startTask);
+        Assert.True((await stopTask).Ok);
+        Assert.False(management.IsManaged(componentId));
+
+        var invokedAfterStop = false;
+        Assert.False(management.TryRunIfManaged(componentId, () => invokedAfterStop = true));
+        Assert.False(invokedAfterStop);
+    }
+
+    [Fact]
+    public async Task StoppedComponent_RejectsHostWriteRoutesBeforeEnqueueOrMutation()
+    {
+        using var fixture = GitRemoteFixture.Create();
+        const string componentId = "CF100A_Demo";
+
+        var config = TestAudit.NewConfig(fixture.Root);
+        using var snapshots = new SnapshotService(config);
+        using var router = new HostCommandRouter(config, snapshots, new RecordingLauncher());
+        await CallAsync(router, "getSnapshot", null);
+
+        var review = await CallAsync(router, "beginPullReview", new
+        {
+            componentIds = new[] { componentId },
+            repoTypes = new[] { "IMPL" }
+        });
+        Assert.True(review.Ok, review.Error?.Message);
+        var reviewId = JsonSerializer.SerializeToElement(review.Data, WebJson).GetProperty("reviewId").GetString()!;
+
+        var create = await CallAsync(router, "runBatch", new
+        {
+            kind = "CREATE",
+            componentIds = new[] { componentId },
+            repoTypes = new[] { "IMPL" },
+            args = new { branch = "feature/ignore-guard", confirm = true }
+        });
+        Assert.True(create.Ok, create.Error?.Message);
+        var createJobId = Assert.IsType<RunBatchResultDto>(create.Data).JobId;
+        var createJob = await WaitForJobAsync(router, createJobId);
+        Assert.Equal("SUCCESS", createJob.State);
+
+        TestGit.Run(fixture.CloneB, "remote", "set-url", "--push", "origin",
+            Path.Combine(fixture.Root, "missing-push.git"));
+        var failedBatch = await CallAsync(router, "runBatch", new
+        {
+            kind = "PUSH",
+            componentIds = new[] { componentId },
+            repoTypes = new[] { "IMPL" },
+            args = new { confirm = true }
+        });
+        Assert.True(failedBatch.Ok, failedBatch.Error?.Message);
+        var failedJobId = Assert.IsType<RunBatchResultDto>(failedBatch.Data).JobId;
+        var failedJob = await WaitForJobAsync(router, failedJobId);
+        Assert.True(failedJob.State == "FAILED",
+            $"Expected FAILED, actual {failedJob.State}: "
+            + string.Join("; ", failedJob.Items.Select(item => $"{item.State}:{item.ErrorCode}:{item.Message}")));
+
+        var stopped = await CallAsync(router, "unbindComponent", new { componentId, mode = "STOP_MANAGE" });
+        Assert.True(stopped.Ok, stopped.Error?.Message);
+        var jobsBefore = Assert.IsType<JobsDto>((await CallAsync(router, "getJobs", new { limit = 20 })).Data).Total;
+
+        AssertStopped(await CallAsync(router, "runRepoAction", new
+        {
+            componentId,
+            repoType = "IMPL",
+            action = "PULL"
+        }));
+        AssertStopped(await CallAsync(router, "runBatch", new
+        {
+            kind = "FETCH",
+            componentIds = new[] { componentId },
+            repoTypes = new[] { "IMPL" }
+        }));
+        AssertStopped(await CallAsync(router, "beginPullReview", new
+        {
+            componentIds = new[] { componentId },
+            repoTypes = new[] { "IMPL" }
+        }));
+        AssertStopped(await CallAsync(router, "executePullReview", new { reviewId }));
+        AssertStopped(await CallAsync(router, "retryFailed", new { jobId = failedJobId }));
+        AssertStopped(await CallAsync(router, "undoCreate", new { jobId = createJobId }));
+        AssertStopped(await CallAsync(router, "restoreBackupRef", new
+        {
+            componentId,
+            repoType = "IMPL",
+            @ref = "refs/backup/sync/test/IMPL",
+            confirm = true
+        }));
+
+        var jobsAfter = Assert.IsType<JobsDto>((await CallAsync(router, "getJobs", new { limit = 20 })).Data).Total;
+        Assert.Equal(jobsBefore, jobsAfter);
     }
 
     [Fact]
@@ -480,5 +664,29 @@ public sealed class HostCommandRouterTests
             ? null
             : JsonSerializer.SerializeToElement(parameters, WebJson);
         return await router.DispatchAsync(method, element, CancellationToken.None);
+    }
+
+    private static async Task<JobDto> WaitForJobAsync(HostCommandRouter router, string jobId)
+    {
+        JobDto? lastJob = null;
+        for (var attempt = 0; attempt < 2400; attempt++)
+        {
+            var result = await CallAsync(router, "getJob", new { jobId });
+            Assert.True(result.Ok, result.Error?.Message);
+            lastJob = Assert.IsType<JobDto>(result.Data);
+            if (lastJob.State is "SUCCESS" or "PARTIAL" or "FAILED" or "CANCELED" or "INTERRUPTED")
+                return lastJob;
+            await Task.Delay(25);
+        }
+
+        throw new TimeoutException(
+            $"Job {jobId} did not reach a terminal state; last state={lastJob?.State}, message={lastJob?.Message}");
+    }
+
+    private static void AssertStopped(CommandResult result)
+    {
+        Assert.False(result.Ok);
+        Assert.Equal(BridgeErrorCodes.ActionNotAllowed, result.Error!.Code);
+        Assert.Contains("停止管理", result.Error.Message, StringComparison.Ordinal);
     }
 }

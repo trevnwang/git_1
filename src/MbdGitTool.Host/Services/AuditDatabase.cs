@@ -836,8 +836,17 @@ public sealed class AuditDatabase
 
     public IReadOnlyList<ComponentManagementRecord> ListComponentManagement()
     {
-        var rows = new List<ComponentManagementRecord>();
-        if (!_available) return rows;
+        return TryListComponentManagement(out var rows) ? rows : Array.Empty<ComponentManagementRecord>();
+    }
+
+    public bool TryListComponentManagement(out IReadOnlyList<ComponentManagementRecord> rows)
+    {
+        var result = new List<ComponentManagementRecord>();
+        if (!_available)
+        {
+            rows = Array.Empty<ComponentManagementRecord>();
+            return false;
+        }
         try
         {
             using var connection = new SqliteConnection(_connectionString);
@@ -847,7 +856,7 @@ public sealed class AuditDatabase
             using var reader = command.ExecuteReader();
             while (reader.Read())
             {
-                rows.Add(new ComponentManagementRecord(
+                result.Add(new ComponentManagementRecord(
                     reader.GetString(0),
                     reader.IsDBNull(1) ? null : reader.GetString(1),
                     reader.GetInt32(2) != 0,
@@ -858,8 +867,11 @@ public sealed class AuditDatabase
         catch (Exception ex) when (ex is SqliteException or IOException or InvalidOperationException)
         {
             HostLog.Warn($"component_management 查询失败（{ex.GetType().Name}）");
+            rows = Array.Empty<ComponentManagementRecord>();
+            return false;
         }
-        return rows;
+        rows = result;
+        return true;
     }
 
     private static string? ReadSqliteVersion(SqliteConnection connection)

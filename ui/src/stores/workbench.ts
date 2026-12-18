@@ -3935,6 +3935,7 @@ function cardContextMenu(event: MouseEvent, componentId: string): void {
     { key: 'card.openWorkbench', label: '在工作台打开' },
     { key: 'card.detail', label: '查看组件详情（抽屉）' },
     { key: 'card.locateFolder', label: '在文件夹视图定位' },
+    { key: `card.ignore:${encodeURIComponent(componentId)}`, label: '忽略此组件…' },
     { key: '-', label: '', separator: true },
     ...batchItems,
     { key: '-', label: '', separator: true },
@@ -3944,6 +3945,22 @@ function cardContextMenu(event: MouseEvent, componentId: string): void {
     { key: '-', label: '', separator: true },
     { key: 'reveal.component', label: '在资源管理器中打开组件目录' },
   ])
+}
+
+function confirmIgnoreComponent(componentId: string): void {
+  if (!componentId.trim()) return
+  openConfirm({
+    title: `忽略组件 ${componentId}？`,
+    body: `将停止管理组件 ${componentId} 的四个仓库。保留本地目录和文件，不会删除内容或修改 Gitea 远端。`,
+    detail: '忽略后，工作台不再展示该组件；文件夹视图仍可在“未纳管”组中只读浏览。可从组件管理中重新纳入。',
+    confirmLabel: '忽略组件',
+    danger: false,
+    onConfirm: () => {
+      closeConfirm()
+      void unbindComponent(componentId, 'STOP_MANAGE')
+    },
+    onCancel: closeConfirm,
+  })
 }
 
 function treeContextMenu(event: MouseEvent, repoType: RepoType, path: string, name: string): void {
@@ -4379,7 +4396,8 @@ function command(key: string): void {
           setView('folder')
           const node = state.folder.byPath.get(`component:${state.selectedComponentId}`)
           if (node) state.folder.expanded.add(node.key)
-        }
+        } else if (key.startsWith('card.ignore:'))
+          confirmIgnoreComponent(decodeURIComponent(key.slice('card.ignore:'.length)))
         return
       }
       if (key.startsWith('copy.')) {

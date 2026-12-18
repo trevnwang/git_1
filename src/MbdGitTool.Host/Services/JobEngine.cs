@@ -74,6 +74,7 @@ public sealed class JobEngine : IDisposable
     private readonly PathPolicy? _paths;
     private readonly BridgeError? _workspaceError;
     private readonly Action? _onJobFinished;
+    private readonly Func<string, Action, bool>? _tryRunIfManaged;
     private readonly Channel<JobRecord> _queue;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Task _worker;
@@ -97,6 +98,7 @@ public sealed class JobEngine : IDisposable
     /// <param name="audit">审计服务（可空；默认按 config 创建）。</param>
     /// <param name="store">作业持久化（可空；默认按 config 创建）。</param>
     /// <param name="onJobFinished">作业结束回调（HostCommandRouter 用于失效派生缓存/刷新 CAS 基线）。</param>
+    /// <param name="tryRunIfManaged">可空；在每个 PENDING item 开始前原子检查纳管状态并提交 RUNNING 转换。</param>
     /// <param name="journal">
     /// M2b-2b 写前 journal（FR-SAFE-04；可空 = 不写 journal）。批量自定义 kind（SYNC/DELETE/CLONE/
     /// RESTORE/CREATE/TAG）在 git 写前由 JobEngine 写 STARTED，结束时记录确定结果或结果未知；单仓五键由
@@ -112,7 +114,8 @@ public sealed class JobEngine : IDisposable
         JobStore? store = null,
         Action? onJobFinished = null,
         OperationJournal? journal = null,
-        BaselineSnapshotService? baseline = null)
+        BaselineSnapshotService? baseline = null,
+        Func<string, Action, bool>? tryRunIfManaged = null)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _snapshots = snapshots ?? throw new ArgumentNullException(nameof(snapshots));
@@ -123,6 +126,7 @@ public sealed class JobEngine : IDisposable
         _audit = audit ?? new OperationAuditService(config);
         _store = store ?? new JobStore(config);
         _onJobFinished = onJobFinished;
+        _tryRunIfManaged = tryRunIfManaged;
 
         if (config.HasWorkspace)
         {
@@ -849,12 +853,10 @@ public sealed class JobEngine : IDisposable
     {
         var stopwatch = Stopwatch.StartNew();
         var repoState = "UNKNOWN";
-        bool started;
+        var started = false;
 
-        lock (_sync)
+        void MarkRunningUnsafe()
         {
-            if (job.State != JobStates.Running || item.State != JobItemStates.Pending || cancellationToken.IsCancellationRequested)
-                return;
             item.State = JobItemStates.Running;
             item.StartedAt = Now();
             started = TryPersistUnsafe();
@@ -868,6 +870,27 @@ public sealed class JobEngine : IDisposable
                 WriteItemAuditUnsafe(job, item, repoState,
                     new BatchItemResult(item.State, item.ErrorCode, item.Message), stopwatch.ElapsedMilliseconds);
             }
+        }
+
+        lock (_sync)
+        {
+            if (job.State != JobStates.Running || item.State != JobItemStates.Pending || cancellationToken.IsCancellationRequested)
+                return;
+
+            var managed = _tryRunIfManaged?.Invoke(item.ComponentId, MarkRunningUnsafe) ?? true;
+            if (!managed)
+            {
+                item.State = JobItemStates.Skipped;
+                item.FinishedAt = Now();
+                item.ErrorCode = BridgeErrorCodes.ActionNotAllowed;
+                item.Message = $"组件 {item.ComponentId} 已停止管理；跳过尚未开始的仓库操作";
+                if (!TryPersistUnsafe()) MarkPersistenceFailureUnsafe(job);
+                WriteItemAuditUnsafe(job, item, repoState,
+                    new BatchItemResult(item.State, item.ErrorCode, item.Message), stopwatch.ElapsedMilliseconds);
+                started = false;
+            }
+
+            if (_tryRunIfManaged is null) MarkRunningUnsafe();
         }
 
         Publish(job);

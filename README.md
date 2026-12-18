@@ -33,7 +33,7 @@
 - **批量操作**：Clone / Pull / Fetch / Checkout / SYNC / Delete / Restore / CREATE；任务中心逐仓进度、取消、仅重试失败项、重启不重复执行。
 - **安全**：写前 journal + 崩溃 reconcile、`.trash` 软删除（30 天）、`refs/backup/sync/*` 备份恢复、DELETE_PENDING、审计 ≥90 天；Token 使用 Windows Credential Manager 按 Gitea 地址/组织隔离，仅以 header 发送。旧版 DPAPI 凭据启动时迁移。
 - **组件修复**：Repair / Re-clone、NO_UPSTREAM 三子型修复、detached HEAD 建分支、EMPTY 首推。
-- **组件管理**：按组件 ID 纳入、停止管理、本地删除（强确认）、已移出视图、待处理删除。
+- **组件管理**：按组件 ID 纳入、组件卡片右键忽略/停止管理（确认后保留四仓并移入文件夹视图“未纳管”组）、本地删除（强确认）、已移出视图、待处理删除。
 - **审计与导出**：operation_log 查询/CSV/JSON 导出、JSONL 兼容、脱敏。
 - **CI**：仅按 v1 设计预留 10 个锚点与数据契约，真实 CI 未接入。
 

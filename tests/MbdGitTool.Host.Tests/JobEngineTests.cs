@@ -288,6 +288,65 @@ public sealed class JobEngineTests
     // ------------------------------------------------------------------ 取消（PENDING / RUNNING）
 
     [Fact]
+    public async Task StopManageWhileItemRuns_AllowsCurrentItemAndSkipsRemainingComponentItems()
+    {
+        using var server = new HangingHttpServer.GatedHttpServer();
+        using var slow = CreateSlowRepository(server.Port, "CF100A_Slow");
+        using var fixture = BatchWorkspace.Create("CF100A_Slow_SIL", "CF100B_Other_IMPL");
+        var slowTarget = Path.Combine(fixture.Root, "CF100A_Slow_Impl");
+        CopyDirectory(slow.RepoPath, slowTarget);
+        MoveOriginTo(slowTarget, $"http://127.0.0.1:{server.Port}/CF100A_Slow_Impl.git");
+
+        var config = TestAudit.NewConfig(fixture.Root);
+        using var snapshots = new SnapshotService(config);
+        using var router = new HostCommandRouter(config, snapshots, new RecordingLauncher());
+        await DispatchAsync(router, "getSnapshot", null);
+
+        var accepted = Assert.IsType<RunBatchResultDto>(Assert.IsType<CommandResult>(
+            await DispatchAsync(router, "runBatch", new
+            {
+                kind = "FETCH",
+                componentIds = new[] { "CF100A_Slow", "CF100B_Other" },
+                repoTypes = new[] { "IMPL", "SIL" }
+            })).Data);
+        await WaitUntilAsync(router, accepted.JobId, job => job.Items.Any(item =>
+            item.ComponentId == "CF100A_Slow" && item.RepoType == "IMPL" && item.State == "RUNNING"));
+        await WaitConditionAsync(() => server.RequestReceived);
+
+        var stopped = await DispatchAsync(router, "unbindComponent", new
+        {
+            componentId = "CF100A_Slow",
+            mode = "STOP_MANAGE"
+        });
+        Assert.True(stopped.Ok, Describe(stopped));
+        server.Release();
+
+        var job = await WaitJobAsync(router, accepted.JobId);
+        var current = Assert.Single(job.Items, item =>
+            item.ComponentId == "CF100A_Slow" && item.RepoType == "IMPL");
+        Assert.Equal("FAILED", current.State);
+        Assert.NotEqual("CANCELED", current.State);
+
+        var skipped = Assert.Single(job.Items, item =>
+            item.ComponentId == "CF100A_Slow" && item.RepoType == "SIL");
+        Assert.Equal("SKIPPED", skipped.State);
+        Assert.Equal(BridgeErrorCodes.ActionNotAllowed, skipped.ErrorCode);
+        Assert.Contains("停止管理", skipped.Message, StringComparison.Ordinal);
+
+        var unaffected = Assert.Single(job.Items, item =>
+            item.ComponentId == "CF100B_Other" && item.RepoType == "IMPL");
+        Assert.Equal("OK", unaffected.State);
+
+        var auditLine = Assert.Single(ReadAuditLines(config), line =>
+            line.Contains("\"jobId\":\"" + accepted.JobId + "\"", StringComparison.Ordinal)
+            && line.Contains("\"componentId\":\"CF100A_Slow\"", StringComparison.Ordinal)
+            && line.Contains("\"repoType\":\"SIL\"", StringComparison.Ordinal));
+        using var auditDocument = JsonDocument.Parse(auditLine);
+        Assert.Equal("SKIPPED", auditDocument.RootElement.GetProperty("result").GetString());
+        Assert.Equal(BridgeErrorCodes.ActionNotAllowed, auditDocument.RootElement.GetProperty("errorCode").GetString());
+    }
+
+    [Fact]
     public async Task Cancel_PendingJob_MarksJobAndItemsCanceled_WithoutExecuting()
     {
         using var server = new HangingHttpServer();
@@ -2407,6 +2466,9 @@ public sealed class JobEngineTests
         TestGit.Run(repoPath, "remote", "set-url", "origin", url);
 
     private static SlowRepository CreateSlowRepository(HangingHttpServer server, string componentId)
+        => CreateSlowRepository(server.Port, componentId);
+
+    private static SlowRepository CreateSlowRepository(int port, string componentId)
     {
         var workspace = new TempWorkspace();
         var dirName = componentId + "_Impl";
@@ -2414,7 +2476,7 @@ public sealed class JobEngineTests
         TestGit.InitRepo(repoPath);
         File.WriteAllText(Path.Combine(repoPath, "README.md"), "slow");
         TestGit.CommitAll(repoPath, "init");
-        TestGit.Run(repoPath, "remote", "add", "origin", $"http://127.0.0.1:{server.Port}/{dirName}.git");
+        TestGit.Run(repoPath, "remote", "add", "origin", $"http://127.0.0.1:{port}/{dirName}.git");
         return new SlowRepository(workspace, repoPath);
     }
 
@@ -2507,6 +2569,100 @@ public sealed class JobEngineTests
             _listener.Start();
             Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
             _acceptLoop = Task.Run(AcceptLoopAsync);
+        }
+
+        public sealed class GatedHttpServer : IDisposable
+        {
+            private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+            private readonly CancellationTokenSource _lifetime = new();
+            private readonly TaskCompletionSource _requestReceived = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private readonly Task _acceptLoop;
+            private Task? _responseTask;
+
+            public GatedHttpServer()
+            {
+                _listener.Start();
+                Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+                _acceptLoop = Task.Run(AcceptLoopAsync);
+            }
+
+            public int Port { get; }
+
+            public bool RequestReceived => _requestReceived.Task.IsCompleted;
+
+            public void Release() => _release.TrySetResult();
+
+            private async Task AcceptLoopAsync()
+            {
+                while (!_lifetime.IsCancellationRequested)
+                {
+                    TcpClient client;
+                    try
+                    {
+                        client = await _listener.AcceptTcpClientAsync(_lifetime.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+                    catch (SocketException)
+                    {
+                        return;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        return;
+                    }
+
+                    _responseTask = RespondAsync(client);
+                }
+            }
+
+            private async Task RespondAsync(TcpClient client)
+            {
+                using (client)
+                {
+                    try
+                    {
+                        var stream = client.GetStream();
+                        var buffer = new byte[4096];
+                        var headers = new StringBuilder();
+                        while (!headers.ToString().EndsWith("\r\n\r\n", StringComparison.Ordinal))
+                        {
+                            var read = await stream.ReadAsync(buffer, _lifetime.Token).ConfigureAwait(false);
+                            if (read == 0) return;
+                            headers.Append(Encoding.ASCII.GetString(buffer, 0, read));
+                        }
+
+                        _requestReceived.TrySetResult();
+                        await _release.Task.WaitAsync(_lifetime.Token).ConfigureAwait(false);
+                        var response = Encoding.ASCII.GetBytes(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        await stream.WriteAsync(response, _lifetime.Token).ConfigureAwait(false);
+                        await stream.FlushAsync(_lifetime.Token).ConfigureAwait(false);
+                    }
+                    catch (IOException)
+                    {
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+            }
+
+            public void Dispose()
+            {
+                Release();
+                _lifetime.Cancel();
+                _listener.Stop();
+                _acceptLoop.GetAwaiter().GetResult();
+                _responseTask?.GetAwaiter().GetResult();
+                _lifetime.Dispose();
+            }
         }
 
         public int Port { get; }

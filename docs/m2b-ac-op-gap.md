@@ -40,6 +40,7 @@
 | AC-REPO-01…08/11 | 单仓修复/EMPTY 首推等 | PARTIAL | 单仓动作/EMPTY 首推已有实现与部分测试 | 逐条 AC 证据 |\n| AC-REPO-09 | NO_UPSTREAM 三子型修复 | COVERED | `FIX_UPSTREAM` PUBLISH/SET/CLEAR + UI + 测试 | — |\n| AC-REPO-10 | DETACHED 建分支 | COVERED | `FIX_DETACHED` + UI + 测试 | — |
 | AC-SAFE-01…04 | 零写/确认/删除零远端 | COVERED | 单测 + 注入矩阵 | — |\n| AC-SAFE-05/06 | 转储/诊断包 | PARTIAL | 默认关闭/脱敏实现 | 真实转储演练 |\n| AC-SAFE-07/08/09 | 脱敏/journal/崩溃 reconcile | COVERED | 真实进程 Kill 写前/写后 + 审计 result | — |\n| AC-SAFE-10/11/12 | 危险扩展/路径穿越/既有 token | PARTIAL | 已有单测 | 安全证据三件套 |\n| AC-SAFE-13 | 凭据 header-only/无 argv | PARTIAL | 测试/G-WIRE 记录 | 归档抓包 |
 | AC-UI-10c | 取消·job UI | COVERED | M2b-1 selfcheck、任务中心 | — |\n| AC-UI-16 | 组件纳入/移出入口 | PARTIAL | 组件管理弹层（纳入/停止/本地删除/已移出/pending）、bind 测试 | CDP 证据 |\n| AC-OP-34 | 证据门禁 | PARTIAL | manifest 有 suite/checks/AC 映射；result.json 补齐 target/url/reachable/commit | AC 台账逐条 + 三方签字 |\n| AC-OP-35 | 故障注入可复现 | PARTIAL | 注入矩阵全 PASS；Release 忽略注入未测 | Release 构建验证 |
+| AC-OP-36 | 卡片右键忽略整组件（STOP_MANAGE） | GAP | SRS FR-CARD-06/FR-OP-12 已冻结：确认后四仓保留、目录进入文件夹视图“未纳管”组，Host 拒绝新写操作，忽略前作业按组件跳过未开始项 | UI/Host 回归及 WPF/CDP 验收 |
 
 ## 仍需完成（M2b final 阻断）
 
